@@ -831,9 +831,9 @@ namespace SparseRREF {
 				return;
 			}
 
-			rows.reserve(nrow + other.nrow);
+			rows.resize(nrow + other.nrow);
 			pool->detach_loop(0, other.nrow, [&](size_t i) {
-				rows.emplace_back(other.rows[i]);
+				rows[nrow + i] = other.rows[i];
 				});
 			pool->wait();
 			nrow += other.nrow;
@@ -3062,7 +3062,6 @@ namespace SparseRREF {
 	sparse_mat<T, index_t> sparse_mat_join(sparse_mat<T, index_t>&& A, sparse_mat<T, index_t>&& B) {
 		sparse_mat<T, index_t> res = std::move(A);
 		res.append(std::move(B));
-		res.ncol = std::max(A.ncol, B.ncol);
 		return res;
 	}
 
@@ -3092,7 +3091,7 @@ namespace SparseRREF {
 		split_into(A, 0);
 		split_into(B, split_row);
 
-		return { A, B };
+		return { std::move(A), std::move(B) };
 	}
 
 	template <typename T, typename index_t>
@@ -3105,14 +3104,13 @@ namespace SparseRREF {
 		sparse_mat<T, index_t> A(split_row, mat.ncol);
 		sparse_mat<T, index_t> B(mat.nrow - split_row, mat.ncol);
 
-		A.rows = std::vector<sparse_vec<T, index_t>>(std::make_move_iterator(mat.rows.begin()),
-			std::make_move_iterator(mat.rows.begin() + split_row));
-		B.rows = std::vector<sparse_vec<T, index_t>>(std::make_move_iterator(mat.rows.begin() + split_row),
-			std::make_move_iterator(mat.rows.end()));
+		const auto middle = mat.rows.begin() + split_row;
+		std::move(mat.rows.begin(), middle, A.rows.begin());
+		std::move(middle, mat.rows.end(), B.rows.begin());
 
 		mat.clear();
 
-		return { A, B };
+		return { std::move(A), std::move(B) };
 	}
 
 	// a submatrix view of sparse_mat

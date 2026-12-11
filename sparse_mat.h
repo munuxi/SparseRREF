@@ -27,16 +27,18 @@ namespace SparseRREF {
 			size_t i = mat(a);
 			if (donelist[i] != index_sval<index_t>())
 				continue;
-			if (mat[i].nnz() == 1) {
+			const auto& row = mat[a];
+			if (row.nnz() == 1) {
+				const auto col = row(0);
 				// a column of negative weight is never a pivot column (see pivots_search);
 				// using it here and discarding the pivot afterwards left a row that the
 				// rational reconstruction could not agree on across primes
-				if (opt->col_weight(mat[i](0)) < 0)
+				if (opt->col_weight(col) < 0)
 					continue;
-				if (!collist[mat[i](0)]) {
+				if (!collist[col]) {
 					localcounter++;
-					pivlist[i] = mat[i](0);
-					collist.insert(mat[i](0));
+					pivlist[i] = col;
+					collist.insert(col);
 				}
 			}
 		}
@@ -80,16 +82,18 @@ namespace SparseRREF {
 			size_t i = mat(a);
 			if (donelist[i] != index_sval<index_t>())
 				continue;
-			if (mat[i].nnz() == 1) {
+			const auto& row = mat[a];
+			if (row.nnz() == 1) {
+				const auto col = row(0);
 				// a column of negative weight is never a pivot column (see pivots_search);
 				// using it here and discarding the pivot afterwards left a row that the
 				// rational reconstruction could not agree on across primes
-				if (opt->col_weight(mat[i](0)) < 0)
+				if (opt->col_weight(col) < 0)
 					continue;
-				if (!collist[mat[i](0)]) {
+				if (!collist[col]) {
 					localcounter++;
-					pivlist[i] = mat[i](0);
-					collist.insert(mat[i](0));
+					pivlist[i] = col;
+					collist.insert(col);
 				}
 			}
 		}
@@ -1919,8 +1923,6 @@ namespace SparseRREF {
 			}
 		}
 
-		sparse_mat<int_t, index_t> matz(mat.nrow, mat.ncol);
-
 		auto check_height_condition = [](const sparse_mat<rat_t, index_t>& matq,
 			const int_t& mod, const int_t& m_height) -> bool {
 			int_t d = sparse_mat_denominator_lcm(matq);
@@ -1942,8 +1944,10 @@ namespace SparseRREF {
 			return m_height * matq.ncol * h < mod;
 			};
 
+		sparse_mat<int_t, index_t> matz;
 		if (!isok || !check_height_condition(matq, mod, m_height)) {
 			isok = false;
+			matz.init(mat.nrow, mat.ncol);
 			for (size_t i = 0; i < mat.nrow; i++)
 				matz[i] = matul[i];
 		}
