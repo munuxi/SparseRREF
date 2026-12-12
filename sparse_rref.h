@@ -244,7 +244,11 @@ namespace SparseRREF {
 	// method 1: only right search (with the default col_weight its pivot columns are the
 	//           leftmost independent ones, i.e. the standard RREF)
 	// method 2: hybrid
-	// TODO: more methods...
+	// method 3: mutual search using full column nnz, including earlier pivot rows
+	inline constexpr bool valid_rref_method(int64_t method) {
+		return method >= 0 && method <= 3;
+	}
+
 	struct rref_option {
 		bool verbose = false;
 		std::ostream* progress_out = &std::cout; // nullptr disables progress output

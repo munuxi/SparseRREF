@@ -103,7 +103,8 @@ int main(int argc, char** argv) {
 			"0: right and left search (permuted)\n"
 			"1: only right search: the leftmost pivot columns, i.e. the standard RREF,\n"
 			"   when the column weights are the default\n"
-			"2: hybrid (permuted)")
+			"2: hybrid (permuted)\n"
+			"3: mutual search using full column nnz (permuted)")
 		.default_value(0)
 		.nargs(1)
 		.scan<'i', int>();
@@ -195,9 +196,9 @@ int main(int argc, char** argv) {
 	rref_option_t opt;
 	int nthread = program.get<int>("--threads");
 	opt->method = program.get<int>("--method");
-	if (opt->method < 0 || opt->method > 2) {
+	if (!valid_rref_method(opt->method)) {
 		std::cerr << "The method is not valid: " << opt->method
-			<< ". It should be 0, 1 or 2." << std::endl;
+			<< ". It should be 0, 1, 2 or 3." << std::endl;
 		exit(1);
 	}
 	if (nthread < 0) {

@@ -28,6 +28,7 @@
       1, "Right": only right search (with the default weights this chooses the leftmost
         independent columns as pivots, i.e. the standard reduced row echelon form).
       2, "Hybrid": hybrid.
+      3, "Mutual": mutual search using full column nnz, including earlier pivot rows.
     - "BackwardSubstitution":
       True: submatrix rref[[ pivots[[All,1]], pivots[[All,2]] ]] is an identity matrix (default).
       False: submatrix is upper triangular (a kernel is requested: the backward substitution
@@ -433,9 +434,11 @@ methodToInteger = <|
   0 -> 0,
   1 -> 1,
   2 -> 2,
+  3 -> 3,
   "RightAndLeft" -> 0,
   "Right" -> 1,
-  "Hybrid" -> 2
+  "Hybrid" -> 2,
+  "Mutual" -> 3
 |>;
 
 (* TODO: maybe allow arbitrary lists, e.g. {"Pivots", "RREF", "Kernel"}? *)

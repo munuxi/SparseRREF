@@ -351,6 +351,66 @@ namespace SparseRREF {
 		return pivots;
 	}
 
+	// Method 3 keeps the contribution of earlier pivot rows to each column.
+	// Those rows leave the transpose but will participate in back substitution.
+	struct mutual_pivot_column {
+		int64_t weight = 0;
+		size_t frozen_nnz = 0;
+		size_t nnz = 0;
+		size_t owner = SIZE_MAX;
+	};
+
+	template <typename T, typename index_t>
+	std::vector<pivot_t<index_t>> pivots_search_mutual(
+		const sparse_mat<T, index_t>& mat, const std::vector<sparse_mat<bool, index_t>>& tranmat_vec,
+		const std::vector<index_t>& leftcols, std::vector<mutual_pivot_column>& columns, thread_pool& pool) {
+
+		for (auto c : leftcols) {
+			columns[c].nnz = columns[c].frozen_nnz;
+			for (const auto& part : tranmat_vec)
+				columns[c].nnz += part[c].nnz();
+		}
+		auto priority = [&](index_t c) {
+			return std::tuple{ columns[c].nnz, columns[c].weight, c };
+		};
+
+		// A column nominates its shortest active row. Keep the pair only if
+		// that row also prefers this column among all eligible columns.
+		pool.detach_blocks<size_t>(0, leftcols.size(), [&](size_t start, size_t end) {
+			for (size_t i = start; i < end; ++i) {
+				const auto c = leftcols[i];
+				auto& col = columns[c];
+				col.owner = SIZE_MAX;
+				if (col.weight < 0 || col.nnz == col.frozen_nnz)
+					continue;
+				std::pair<size_t, size_t> best{ SIZE_MAX, SIZE_MAX };
+				for (const auto& part : tranmat_vec)
+					for (auto r : part[c].index_span())
+						best = std::min(best, std::pair{ mat[r].nnz(), size_t(r) });
+
+				const auto row = best.second;
+				const auto key = priority(c);
+				auto preferred = [&](index_t j) {
+					return columns[j].weight >= 0 && priority(j) < key;
+				};
+				if (std::ranges::none_of(mat[row].index_span(), preferred))
+					col.owner = row;
+			}
+			}, 64);
+		pool.wait();
+
+		std::vector<pivot_t<index_t>> pivots;
+		for (auto c : leftcols)
+			if (columns[c].owner != SIZE_MAX)
+				pivots.push_back({ index_t(columns[c].owner), c });
+
+		// Each pivot row is zero in all earlier pivot columns in this order.
+		std::ranges::sort(pivots, std::less{}, [&](auto p) { return priority(p.c); });
+		for (auto p : pivots)
+			for (auto j : mat[p.r].index_span())
+				++columns[j].frozen_nnz;
+		return pivots;
+	}
 
 	// For a pivot column, the rows holding a nonzero in it. Only the pivot columns are built:
 	// the pivot rows are counted into them over one static split, then written in the same
@@ -1494,8 +1554,6 @@ namespace SparseRREF {
 			now_nnz = mat.nnz();
 
 			for (size_t i = 0; i < mat.nrow; i++) {
-				if (opt->col_weight(rowpivs[i]) < 0)
-					rowpivs[i] = sv; // mark as unused
 				if (rowpivs[i] != sv)
 					n_pivots.emplace_back(i, rowpivs[i]);
 			}
@@ -1525,8 +1583,7 @@ namespace SparseRREF {
 
 		int method = opt->method;
 
-		// the per-thread transposes serve the left search only (methods 0 and 2); with the
-		// right-only search they were allocated (ncol row headers per thread) and never used
+		// Only the right-only search can skip the per-thread transposes.
 		std::vector<sparse_mat<bool, index_t>> tranmat_vec;
 
 		if (method != 1) {
@@ -1543,7 +1600,14 @@ namespace SparseRREF {
 			pool.wait();
 		}
 
-		if (method == 0 || method == 2) {
+		std::vector<mutual_pivot_column> mutual_columns;
+		if (method == 3) {
+			// Singleton pivots have no entries in the remaining columns.
+			mutual_columns.resize(mat.ncol);
+			for (auto c : leftcols)
+				mutual_columns[c].weight = opt->col_weight(c);
+		}
+		else if (method == 0 || method == 2) {
 			// sort pivots by nnz, it will be faster
 			std::ranges::stable_sort(leftcols, std::less{},
 				[&tranmat_vec](size_t r) {
@@ -1568,9 +1632,9 @@ namespace SparseRREF {
 
 			std::vector<pivot_t<index_t>> ps;
 
-			// case 1 is to use the right search method
 			switch (method) {
 			case 1: ps = pivots_search_right(mat, leftrows, opt->col_weight); break;
+			case 3: ps = pivots_search_mutual(mat, tranmat_vec, leftcols, mutual_columns, pool); break;
 			default: ps = pivots_search(mat, tranmat_vec, leftrows, leftcols, opt->col_weight); break;
 			}
 

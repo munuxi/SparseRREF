@@ -865,7 +865,7 @@ EXTERN_C DLLEXPORT int sprref_mod_rref(WolframLibraryData ld, mint Argc, MArgume
 	auto naFuns = ld->numericarrayLibraryFunctions;
 	if (naFuns->MNumericArray_getType(na_in) != MNumericArray_Type_UBit8)
 		return LIBRARY_FUNCTION_ERROR;
-	if (method < 0 || method > 2 || output_mode < 0 || output_mode > 3)
+	if (!valid_rref_method(method) || output_mode < 0 || output_mode > 3)
 		return LIBRARY_FUNCTION_ERROR;
 
 	auto in_str = (uint8_t*)(naFuns->MNumericArray_getData(na_in));
@@ -1056,7 +1056,7 @@ EXTERN_C DLLEXPORT int sprref_mod_rref_task(WolframLibraryData ld, mint Argc, MA
 
 	if (naFuns->MNumericArray_getType(na_in) != MNumericArray_Type_UBit8)
 		return LIBRARY_FUNCTION_ERROR;
-	if (method < 0 || method > 2 || output_mode < 0 || output_mode > 3)
+	if (!valid_rref_method(method) || output_mode < 0 || output_mode > 3)
 		return LIBRARY_FUNCTION_ERROR;
 
 	// the argument belongs to the kernel and is only valid while this call runs, so the bytes are
@@ -1111,7 +1111,7 @@ EXTERN_C DLLEXPORT int sprref_rat_rref(WolframLibraryData ld, mint Argc, MArgume
 
 	if (naFuns->MNumericArray_getType(na_in) != MNumericArray_Type_UBit8)
 		return LIBRARY_FUNCTION_ERROR;
-	if (method < 0 || method > 2 || output_mode < 0 || output_mode > 3)
+	if (!valid_rref_method(method) || output_mode < 0 || output_mode > 3)
 		return LIBRARY_FUNCTION_ERROR;
 
 	auto in_str = (uint8_t*)(naFuns->MNumericArray_getData(na_in));
@@ -1249,7 +1249,7 @@ EXTERN_C DLLEXPORT int sprref_rat_rref_task(WolframLibraryData ld, mint Argc, MA
 
 	if (naFuns->MNumericArray_getType(na_in) != MNumericArray_Type_UBit8)
 		return LIBRARY_FUNCTION_ERROR;
-	if (method < 0 || method > 2 || output_mode < 0 || output_mode > 3)
+	if (!valid_rref_method(method) || output_mode < 0 || output_mode > 3)
 		return LIBRARY_FUNCTION_ERROR;
 
 	auto* data = (uint8_t*)(naFuns->MNumericArray_getData(na_in));
