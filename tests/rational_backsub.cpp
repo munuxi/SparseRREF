@@ -4,6 +4,7 @@
 #include <condition_variable>
 #include <iostream>
 #include <mutex>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -81,15 +82,19 @@ static void large_border_case(int ordering, size_t threads) {
     options->pool.set_cleanup_func([] { flint_cleanup(); });
     for (int repeat = 0; repeat < 3; ++repeat) {
         auto actual = original;
-        const auto transpose = build_pivot_transpose(actual, pivots, options->pool);
+        if (ordering < 0 && repeat == 2) {
+            triangular_solver_2(actual, pivots, field, options);
+        } else {
+            const auto transpose = build_pivot_transpose(actual, pivots, options->pool);
 #ifdef SPARSERREF_TEST_EXPECT_POOL
-        if (threads > 1)
-            observe_pool_path(options->pool, true, [&] {
-                triangular_solver(actual, transpose, pivots, field, options, ordering);
-            });
-        else
+            if (threads > 1)
+                observe_pool_path(options->pool, true, [&] {
+                    triangular_solver(actual, transpose, pivots, field, options, ordering);
+                });
+            else
 #endif
-            triangular_solver(actual, transpose, pivots, field, options, ordering);
+                triangular_solver(actual, transpose, pivots, field, options, ordering);
+        }
         // Eliminating the one border column leaves identity and b[r]-a[r]*b[anchor].
         // Checking its complete support gives an exact oracle without cubic dense work.
         for (int r = 0; r < rank; ++r) {
@@ -108,14 +113,17 @@ static void check_case(int rank, int ordering, bool large, size_t threads) {
     const size_t rows = rank + 3, cols = rank + 5;
     std::vector<pivot_t<int>> pivots;
     std::vector<T> dense(rows * cols);
-    for (int i = 0; i < rank; ++i) pivots.push_back({(i * 7) % rank, (i * 11) % rank});
+    // Leave free columns on both sides of the permuted pivot columns.
+    for (int i = 0; i < rank; ++i) pivots.push_back({(i * 7) % rank, 2 + (i * 11) % rank});
     for (int i = 0; i < rank; ++i) {
         const auto [r, c] = pivots[i]; dense[r * cols + c] = T(1);
         for (int j = 0; j < rank; ++j) {
             if ((ordering < 0 ? j > i : j < i) && (i + j) % 4 != 0)
                 dense[r * cols + pivots[j].c] = coefficient<T>(i * 31 + j * 7 + 3, large, field);
         }
-        for (size_t j = rank; j < cols; ++j) dense[r * cols + j] = coefficient<T>(i * 17 + j, large, field);
+        for (size_t j = 0; j < cols; ++j)
+            if (j < 2 || j >= size_t(rank) + 2)
+                dense[r * cols + j] = coefficient<T>(i * 17 + j, large, field);
     }
     // A nonpivot row is deliberately nonzero and must remain untouched.
     dense[(rows - 1) * cols + cols - 1] = T(3);
@@ -142,7 +150,9 @@ static void check_case(int rank, int ordering, bool large, size_t threads) {
     options->pool.set_cleanup_func([] { flint_cleanup(); });
     for (int repeat = 0; repeat < 3; ++repeat) {
         auto actual = original;
-        if (repeat % 2) {
+        if (ordering < 0 && repeat == 2) {
+            triangular_solver_2(actual, pivots, field, options);
+        } else if (repeat % 2) {
             const auto transpose = build_pivot_transpose(actual, pivots, options->pool);
             triangular_solver(actual, transpose, pivots, field, options, ordering);
         } else triangular_solver(actual, pivots, field, options, ordering);
@@ -159,6 +169,7 @@ static void check_case(int rank, int ordering, bool large, size_t threads) {
     options->abort = true;
     auto untouched = original;
     triangular_solver(untouched, pivots, field, options, ordering);
+    if (ordering < 0) triangular_solver_2(untouched, pivots, field, options);
     for (size_t r = 0; r < rows; ++r)
         for (size_t c = 0; c < cols; ++c) {
             const auto* entry = untouched.find(r, c); const auto& value = dense[r * cols + c];
@@ -166,10 +177,36 @@ static void check_case(int rank, int ordering, bool large, size_t threads) {
         }
 }
 
+static void check_binary_layers() {
+    const field_t field(FIELD_Fp, 2);
+    rref_option_t options;
+    sparse_mat<bool, uint32_t> mat(4, 9);
+    const std::vector<std::vector<uint32_t>> input{{2, 5}, {0, 2, 4, 6}, {0, 1, 3, 4, 7}, {8}};
+    for (size_t r = 0; r < mat.nrow; ++r)
+        for (auto c : input[r]) mat[r].push_back(c);
+    std::vector<std::vector<pivot_t<uint32_t>>> pivots{{{3, 8}}, {{0, 5}, {1, 2}}, {{2, 4}}};
+    std::swap(pivots[1][0], pivots[1][1]);
+    std::ostringstream error;
+    auto* previous = std::cerr.rdbuf(error.rdbuf());
+    triangular_solver_2(mat, pivots, field, options);
+    std::cerr.rdbuf(previous);
+    require(options->abort && error.str().starts_with("Error: triangular_solver_2"),
+            "invalid pivot order did not report an error and stop");
+    for (size_t r = 0; r < mat.nrow; ++r)
+        require(std::ranges::equal(mat[r].index_span(), input[r]), "invalid order modified a row");
+    options->abort = false;
+    std::swap(pivots[1][0], pivots[1][1]);
+    triangular_solver_2(mat, pivots, field, options);
+    const std::vector<std::vector<uint32_t>> expected{{1, 3, 5, 6, 7}, {1, 2, 3, 6, 7}, input[2], input[3]};
+    for (size_t r = 0; r < mat.nrow; ++r)
+        require(std::ranges::equal(mat[r].index_span(), expected[r]), "wrong binary support");
+}
+
 int main(int argc, char** argv) {
     try {
         const size_t width = argc > 1 ? std::stoul(argv[1]) : 2;
         require(width >= 1, "thread count must be positive");
+        check_binary_layers();
         for (const size_t threads : {size_t(1), width})
             for (int ordering : {-1, 1}) {
                 check_case<rat_t>(0, ordering, false, threads);

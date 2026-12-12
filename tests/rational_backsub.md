@@ -30,6 +30,12 @@ rows, both transpose overloads, pool reuse and pre-aborted calls. A separate
 row and its complete support. Its first column update crosses the default
 cutoff at every listed width and exercises bounded task grouping.
 
+The upper-triangular cases also check `triangular_solver_2` against the same
+oracles. Free columns on both sides of the pivots exercise sorted writeback.
+A binary example checks cancellation across levels and the singleton batch.
+It also verifies that an invalid pivot order reports an error on stderr and
+sets `opt->abort` before any row changes.
+
 The test-only `SPARSERREF_TEST_EXPECT_POOL` flag enables deterministic queue
 observation while workers are parked. This checks solver dispatch through the
 precomputed-transpose overload, excluding transpose construction from the
