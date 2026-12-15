@@ -30,7 +30,7 @@ With `--method 1` and the default column weights, the pivot columns are the **le
 Right search (RW) keeps the greedy set of pivot columns $P$ in each batch. Let $\ell(r)$ be the first eligible column of row $r$. Working from right to left in column priority order, RW chooses a row that minimizes
 
 $$
-W(c) = \min_{r:\,\ell(r)=c} \left(\operatorname{nnz}(r) + \sum_{j \in (P \cap \operatorname{supp}(r)) \setminus \{c\}} W(j)\right).
+W(c) = \min_{r:\,\ell(r)=c} \left(\mathrm{nnz}(r) + \sum_{j \in (P \cap \mathrm{supp}(r)) \setminus \{c\}} W(j)\right).
 $$
 
 Each term in the sum estimates the work triggered by another pivot in the same batch. Ties favor shorter rows, then smaller row indices. Elimination proceeds from left to right within the batch.
@@ -231,8 +231,8 @@ SparseRREF uses less memory than Spasm, since its result has fewer nonzero value
 @software{SparseRREF,
   author    = {Li, Zhenjie},
   title     = {{SparseRREF}: Exact Sparse Reduced Row Echelon Form in {C++}},
-  version   = {0.4.0},
-  doi       = {10.5281/zenodo.21278863},
+  version   = {0.5.0},
+  doi       = {10.5281/zenodo.25232534},
   url       = {https://github.com/munuxi/SparseRREF}
 }
 ```
