@@ -22,7 +22,7 @@ namespace SparseRREF {
 	// because the matrix reader comes first in this file.
 	template <typename T, typename index_t>
 	sparse_tensor<T, index_t, SPARSE_CSR> sparse_tensor_read_wxf(const std::vector<WXF_PARSER::Token>& tokens,
-		const field_t& F, thread_pool* pool = nullptr, bool sort_ind = true);
+		const field_t& F, parallel_option opt = {}, bool sort_ind = true);
 
 	// Files larger than this are mapped instead of being copied into memory.
 	inline constexpr uintmax_t wxf_mmap_threshold = 1ULL << 30;
@@ -287,7 +287,7 @@ namespace SparseRREF {
 
 	// SparseArray[Automatic,dims,imp_val = 0,{1,{rowptr,colindex},vals}]
 	template <typename T, typename index_t>
-	sparse_tensor<T, index_t, SPARSE_CSR> sparse_tensor_read_wxf(const std::vector<WXF_PARSER::Token>& tokens, const field_t& F, thread_pool* pool, bool sort_ind) {
+	sparse_tensor<T, index_t, SPARSE_CSR> sparse_tensor_read_wxf(const std::vector<WXF_PARSER::Token>& tokens, const field_t& F, parallel_option opt, bool sort_ind) {
 		using st = sparse_tensor<T, index_t, SPARSE_CSR>;
 
 		if (tokens.size() < 13) {
@@ -378,7 +378,11 @@ namespace SparseRREF {
 		}
 
 		// imp_val
-		if (tokens[4].get_integer() != 0) {
+		const bool imp_val_is_machine_integer = tokens[4].type == WXF_PARSER::WXF_HEAD::i8 ||
+			tokens[4].type == WXF_PARSER::WXF_HEAD::i16 ||
+			tokens[4].type == WXF_PARSER::WXF_HEAD::i32 ||
+			tokens[4].type == WXF_PARSER::WXF_HEAD::i64;
+		if (!imp_val_is_machine_integer || tokens[4].get_integer() != 0) {
 			std::cerr << "Error: sparse_tensor_read: the implicit value is not 0" << std::endl;
 			return st();
 		}
@@ -519,7 +523,10 @@ namespace SparseRREF {
 				copy_arr(tokens[12], tensor.data.valptr);
 			else if constexpr (std::is_same_v<T, ulong>) {
 				copy_modify_arr(tokens[12], tensor.data.valptr, [&](auto v) {
-					return nmod_set_si(v, F.mod);
+					if constexpr (std::is_signed_v<decltype(v)>)
+						return nmod_set_si(v, F.mod);
+					else
+						return nmod_set_ui(v, F.mod);
 					});
 			}
 		}
@@ -611,13 +618,13 @@ namespace SparseRREF {
 		}
 		
 		if (sort_ind && !tensor.check_sorted())
-			tensor.sort_indices(pool);
+			tensor.sort_indices(opt);
 
 		return tensor;
 	}
 
 	template <typename T, typename index_t>
-	auto sparse_tensor_read_wxf(const std::filesystem::path file, const field_t& F, thread_pool* pool = nullptr, bool sort_ind = true) {
+	auto sparse_tensor_read_wxf(const std::filesystem::path file, const field_t& F, parallel_option opt = {}, bool sort_ind = true) {
 		if (!std::filesystem::exists(file)) {
 			std::cerr << file << " does not exist." << std::endl;
 			return sparse_tensor<T, index_t, SPARSE_CSR>();
@@ -632,7 +639,7 @@ namespace SparseRREF {
 			return sparse_tensor<T, index_t, SPARSE_CSR>();
 		}
 
-		return sparse_tensor_read_wxf<T, index_t>(wxf_parser.tokens, F, pool, sort_ind);
+		return sparse_tensor_read_wxf<T, index_t>(wxf_parser.tokens, F, opt, sort_ind);
 	}
 
 	// SparseArray[Automatic,dims,imp_val = 0,{1,{rowptr,colindex},vals}]
