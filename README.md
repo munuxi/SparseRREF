@@ -71,7 +71,7 @@ Usage: SparseRREF [--help] [--version] [--output VAR]
                   [--no-backward-substitution]
                   input_file
 
-(exact) Sparse Reduced Row Echelon Form v0.4.2
+(exact) Sparse Reduced Row Echelon Form v0.5.0
 
 Positional arguments:
   input_file                       input file in the Matrix Market exchange formats (MTX),
@@ -194,7 +194,7 @@ We compare it with [Spasm](https://github.com/cbouilla/spasm). Platform and Conf
 	OS: Arch Linux x86-64
 	Compiler: gcc version 16.2.1 20260810 (GCC)
 	FLINT: v3.6.0
-	SparseRREF: v0.4.2
+	SparseRREF: v0.4.2 (default method 0) and v0.5.0 (default method 3)
 	Prime number: 1073741827 ~ 2^30
 	Configuration: 
 	  - Spasm: Default configuration for Spasm, first spasm_echelonize and then spasm_rref
@@ -202,15 +202,17 @@ We compare it with [Spasm](https://github.com/cbouilla/spasm). Platform and Conf
 
 The first two test matrices come from https://hpac.imag.fr; bs comes from symbolic bootstrap, and ibp comes from IBPs of Feynman integrals:
 
-| Matrix   | (#row, #col, #non-zero-values, rank)   | Spasm (echelonize + rref)    | SparseRREF |
-| -------- | -------------------------------------- | ---------------------------- | ---------- |
-| GL7d24   | (21074, 105054, 593892, 18549)         | 8.5s + 28.0s                 | 1.67s      |
-| M0,6-D10 | (1274688, 616320, 5342400, 493432)     | 42.8s + 5.4s                 | 34.39s     |
-| bs-1     | (202552, 64350, 11690309, 62130)       | 2.9s + 0.6s                  | 0.40s      |
-| bs-2     | (709620, 732600, 48819232, 709620)     | too slow                     | 82.24s     |
-| bs-3     | (10011551, 2958306, 33896262, 2867955) | 312s + 182.4s                | 17.22s     |
-| ibp-1    | (69153, 73316, 1117324, 58252)         | 1348s + 3734.4s              | 1.90s      |
-| ibp-2    | (169323, 161970, 2801475, 135009)      | too slow                     | 10.60s     |
+| Matrix   | (#row, #col, #non-zero-values, rank)   | Spasm (echelonize + rref)    | SparseRREF v0.4.2 | SparseRREF v0.5.0 |
+| -------- | -------------------------------------- | ---------------------------- | ----------------: | ----------------: |
+| GL7d24   | (21074, 105054, 593892, 18549)         | 8.5s + 28.0s                 |             1.67s |         **0.58s** |
+| M0,6-D10 | (1274688, 616320, 5342400, 493432)     | 42.8s + 5.4s                 |            34.39s |        **28.61s** |
+| bs-1     | (202552, 64350, 11690309, 62130)       | 2.9s + 0.6s                  |         **0.40s** |             0.47s |
+| bs-2     | (709620, 732600, 48819232, 709620)     | too slow                     |            82.24s |        **11.78s** |
+| bs-3     | (10011551, 2958306, 33896262, 2867955) | 312s + 182.4s                |            17.22s |        **11.55s** |
+| ibp-1    | (69153, 73316, 1117324, 58252)         | 1348s + 3734.4s              |             1.90s |         **1.02s** |
+| ibp-2    | (169323, 161970, 2801475, 135009)      | too slow                     |            10.60s |         **4.94s** |
+
+In one run per matrix, v0.5.0 improved on the published v0.4.2 times for six of the seven matrices. The largest speedup was **6.98×** on `bs-2`.
 
 Some Spasm runs are slow because there is not enough physical memory and it starts swapping. In most cases
 SparseRREF uses less memory than Spasm, since its result has fewer nonzero values.

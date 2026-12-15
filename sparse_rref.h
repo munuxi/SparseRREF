@@ -59,10 +59,10 @@
 
 namespace SparseRREF {
 	// version
-	static const char version[] = "v0.4.2";
+	static const char version[] = "v0.5.0";
 	static const int version_major = 0;
-	static const int version_minor = 4;
-	static const int version_patch = 2;
+	static const int version_minor = 5;
+	static const int version_patch = 0;
 
 	enum SPARSE_FILE_TYPE {
 		SPARSE_FILE_TYPE_PLAIN,
