@@ -21,6 +21,7 @@
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iomanip>
 #include <iostream>
 #include <map>
@@ -241,10 +242,11 @@ namespace SparseRREF {
 
 	// rref_option
 	// method 0: right and left search
-	// method 1: only right search (with the default col_weight its pivot columns are the
-	//           leftmost independent ones, i.e. the standard RREF)
-	// method 2: hybrid
+	// method 1: right search with recursive pivot row costs (standard RREF with default weights)
+	// method 2: hybrid, starting with method 0 and switching to method 1
 	// method 3: mutual search using full column nnz, including earlier pivot rows
+	inline constexpr int default_rref_method = 3;
+
 	inline constexpr bool valid_rref_method(int64_t method) {
 		return method >= 0 && method <= 3;
 	}
@@ -257,9 +259,9 @@ namespace SparseRREF {
 		std::atomic<bool> abort = false;
 		bool is_back_sub = true;
 		bool eliminate_one_nnz = true;
-		int method = 0;
+		int method = default_rref_method;
 		int print_step = 100;
-		std::function<int64_t(int64_t)> col_weight = [](int64_t i) { return i; };
+		std::function<int64_t(int64_t)> col_weight = std::identity{};
 		thread_pool pool = thread_pool(1); // default: thread pool with 1 thread
 	};
 	using rref_option_t = rref_option[1];

@@ -101,11 +101,10 @@ int main(int argc, char** argv) {
 	program.add_argument("-m", "--method")
 		.help("method of RREF:\n"
 			"0: right and left search (permuted)\n"
-			"1: only right search: the leftmost pivot columns, i.e. the standard RREF,\n"
-			"   when the column weights are the default\n"
-			"2: hybrid (permuted)\n"
+			"1: right search with recursive row costs (standard RREF up to row permutation)\n"
+			"2: hybrid of methods 0 and 1 (permuted)\n"
 			"3: mutual search using full column nnz (permuted)")
-		.default_value(0)
+		.default_value(default_rref_method)
 		.nargs(1)
 		.scan<'i', int>();
 	program.add_argument("-op", "--output-pivots")

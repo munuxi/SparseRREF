@@ -294,60 +294,89 @@ namespace SparseRREF {
 		return result;
 	}
 
-	// first choose the pivot with minimal col_weight
-	// if the col_weight is negative, we do not choose it
-	// only right search version, do not need the full tranpose
+	// Right search (RW). Keep the greedy column set, then choose a representative
+	// for each column by counting the work along paths through this batch.
 	template <typename T, typename index_t>
 	std::vector<pivot_t<index_t>> pivots_search_right(const sparse_mat<T, index_t>& mat,
 		const std::vector<size_t>& leftrows,
-		const std::function<int64_t(int64_t)>& col_weight = [](int64_t i) { return i; }) {
+		const std::function<int64_t(int64_t)>& col_weight = std::identity{}) {
 
 		std::vector<pivot_t<index_t>> pivots;
-		bit_array c_dict((size_t)mat.ncol + 1);
+		if (leftrows.empty())
+			return pivots;
 
-		// col_weight is a pure function of the column index and is queried for nearly
-		// every scanned element below, so evaluate it once per column
-		std::vector<int64_t> col_w(mat.ncol);
-		for (index_t i = 0; i < mat.ncol; i++)
-			col_w[i] = col_weight(i);
-
-		for (auto row : leftrows) {
-			index_t col = 0;
-			size_t mnnz = SIZE_MAX;
-			int64_t wcol = 0;
-			bool flag = true;
-
-			for (auto c : mat[row].index_span()) {
-				int64_t wc = col_w[c];
-				// negative weight means that we do not want to select this column
-				if (wc < 0)
+		// Group all candidates by their first eligible column, including rows
+		// blocked during the greedy scan. Links are positions in leftrows.
+		std::vector<uint64_t> head_or_work(mat.ncol, SIZE_MAX);
+		std::vector<size_t> next(leftrows.size());
+		{
+			bit_array chosen(mat.ncol);
+			const bool natural = col_weight.target<std::identity>() != nullptr;
+			std::vector<int64_t> weight;
+			if (!natural) {
+				weight.resize(mat.ncol);
+				for (size_t c = 0; c < mat.ncol; ++c)
+					weight[c] = col_weight(c);
+			}
+			auto priority = [&](size_t c) { return std::pair{ weight[c], c }; };
+			for (size_t i = 0; i < leftrows.size(); ++i) {
+				const auto& row = mat[leftrows[i]];
+				if (row.nnz() == 0)
 					continue;
-				flag = !c_dict.test(c);
-				if (!flag)
-					break;
-				if (mnnz > 0) {
-					mnnz = 0;
-					col = c;
-					wcol = wc;
+				size_t lead = SIZE_MAX;
+				bool blocked = false;
+				if (natural) {
+					// Canonical rows are already in column order.
+					lead = row(0);
+					blocked = std::ranges::any_of(row.index_span(), [&](auto c) { return chosen.test(c); });
 				}
-				// make the result stable
-				else if (mnnz == 0) {
-					if (wc < wcol) {
-						col = c;
-						wcol = wc;
+				else {
+					for (auto c : row.index_span()) {
+						if (weight[c] < 0)
+							continue;
+						if (lead == SIZE_MAX || priority(c) < priority(lead))
+							lead = c;
+						blocked |= chosen.test(c);
 					}
-					else if (wc == wcol && c < col)
-						col = c;
+					if (lead == SIZE_MAX)
+						continue;
 				}
+				next[i] = head_or_work[lead];
+				head_or_work[lead] = i;
+				if (!blocked)
+					chosen.insert(lead);
 			}
-			if (!flag)
-				continue;
-			if (mnnz != SIZE_MAX) {
-				pivots.emplace_back(row, col);
-				c_dict.insert(col);
+
+			pivots.reserve(chosen.nnz());
+			for (size_t c = 0; c < mat.ncol; ++c) {
+				if (chosen.test(c))
+					pivots.push_back({ 0, index_t(c) });
+				else
+					head_or_work[c] = 0;
 			}
+			if (!natural)
+				std::ranges::sort(pivots, std::less{}, [&](auto p) { return priority(p.c); });
 		}
 
+		// Each row can only depend on later pivots. In reverse order their
+		// list heads have already been replaced by costs. Non-pivots cost zero.
+		for (auto& [r, c] : std::views::reverse(pivots)) {
+			const size_t first = head_or_work[c];
+			head_or_work[c] = 0;
+			auto best = std::tuple{ UINT64_MAX, SIZE_MAX, SIZE_MAX };
+			for (size_t i = first; i != SIZE_MAX; i = next[i]) {
+				const auto row = leftrows[i];
+				uint64_t cost = mat[row].nnz();
+				for (auto j : mat[row].index_span()) {
+					cost += std::min(head_or_work[j], UINT64_MAX - cost);
+					if (cost > std::get<0>(best))
+						break;
+				}
+				best = std::min(best, std::tuple{ cost, mat[row].nnz(), row });
+			}
+			head_or_work[c] = std::get<0>(best);
+			r = index_t(std::get<2>(best));
+		}
 		return pivots;
 	}
 

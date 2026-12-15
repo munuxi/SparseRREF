@@ -24,11 +24,11 @@
       2, "RREF,Pivots": returns {rref, pivots}.
       3, "RREF,Kernel,Pivots": returns {rref, kernel, pivots}.
     - "Method":
-      0, "RightAndLeft": right and left search (default).
-      1, "Right": only right search (with the default weights this chooses the leftmost
-        independent columns as pivots, i.e. the standard reduced row echelon form).
-      2, "Hybrid": hybrid.
-      3, "Mutual": mutual search using full column nnz, including earlier pivot rows.
+      0, "RightAndLeft": right and left search.
+      1, "Right": right search with recursive row costs. The leftmost independent
+        columns are pivots, giving the standard RREF up to row permutation.
+      2, "Hybrid": starts with "RightAndLeft" and switches to "Right" for small batches.
+      3, "Mutual": mutual search using full column nnz, including earlier pivot rows (default).
     - "BackwardSubstitution":
       True: submatrix rref[[ pivots[[All,1]], pivots[[All,2]] ]] is an identity matrix (default).
       False: submatrix is upper triangular (a kernel is requested: the backward substitution
@@ -167,7 +167,7 @@ Unprotect["SparseRREF`*"];
 Options[SparseRREF] = {
   Modulus -> 0,
   "OutputMode" -> "RREF",
-  "Method" -> "RightAndLeft",
+  "Method" -> "Mutual",
   "BackwardSubstitution" -> True,
   "Threads" -> 1,
   "Verbose" -> False,

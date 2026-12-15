@@ -77,12 +77,12 @@
 	   hands over the bytes of a finished task as the ByteArray to deserialize. They are loaded the
 	   same way, see SparseRREF.wl. *)
 
-	(* the first matrix is the result of rref, and the second is its kernel *)
-	modrref[mat_SparseArray, p_?IntegerQ, outputMode_ : 0, method : 0, backSub : True, nthread_ : 1, verbose : False, printStep : 100] :=
-		BinaryDeserialize[modRREFLibFunction[BinarySerialize[mat], p, outputMode, method, backSub, nthread, verbose, printStep]];
+	(* outputMode 0 returns the RREF. Use 1 to also return the kernel. *)
+	modrref[mat_SparseArray, p_?IntegerQ, outputMode_ : 0, method_ : 3, backSub_ : True, nthread_ : 1, verbose_ : False, printStep_ : 100] :=
+		BinaryDeserialize[modRREFLibFunction[BinarySerialize[mat], p, outputMode, method, backSub, nthread, verbose, printStep, False]];
 
-	ratrref[mat_SparseArray, outputMode_ : 0, method : 0, backSub : True, nthread_ : 1, verbose : False, printStep : 100] :=
-		BinaryDeserialize[ratRREFLibFunction[BinarySerialize[mat], outputMode, method, backSub, nthread, verbose, printStep]];
+	ratrref[mat_SparseArray, outputMode_ : 0, method_ : 3, backSub_ : True, nthread_ : 1, verbose_ : False, printStep_ : 100] :=
+		BinaryDeserialize[ratRREFLibFunction[BinarySerialize[mat], outputMode, method, backSub, nthread, verbose, printStep, False]];
 
 	```
 */

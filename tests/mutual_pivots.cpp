@@ -69,8 +69,7 @@ int main() {
         const field_t fp(FIELD_Fp, 101), qq(FIELD_QQ);
         for (size_t threads : {1, 4}) {
             rref_option_t opt;
-            require(opt->method == 0, "default method changed");
-            opt->method = 3;
+            require(opt->method == 3, "mutual search should be the default");
             opt->pool.reset(threads);
             opt->pool.set_cleanup_func([] { flint_cleanup(); });
             check_full_degree<ulong, int>(fp, opt);

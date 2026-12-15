@@ -21,9 +21,19 @@ The code mainly depends on [FLINT](https://flintlib.org/) to support arithmetic,
 
 ### What to compute?
 
-For a sparse matrix $M$, the code computes its RREF $\Lambda$ with row and column permutations by default (`--method 0`). In practice, this is the most efficient way to solve a linear system or to obtain the kernel. Instead of permuting the rows and columns explicitly, we keep the row and column ordering of the matrix, i.e. the i-th row/column of $\Lambda$ is the i-th row/column of $M$, and the permutation is given implicitly by the pivots, which are a list of pairs (row, col). In the ordering of pivots, the submatrix $\Lambda[\text{rows in pivots},\text{cols in pivots}]$ of $\Lambda$ is an identity matrix (if `--no-backward-substitution` is enabled, it is upper triangular). 
+The default is mutual search (`--method 3`). For a sparse matrix $M$, this computes its RREF $\Lambda$ up to row and column permutations. The matrix stays in its original row and column order. The pivots, a list of (row, col) pairs, specify the permutations. In pivot order, $\Lambda[\text{rows in pivots},\text{cols in pivots}]$ is the identity matrix after back substitution and upper triangular with `--no-backward-substitution`.
 
-Methods 0, 2 and 3 choose a basis of the column space and give an RREF up to a row **and column** permutation. With `--method 1` and the default column weights, the pivot columns are the **leftmost** independent ones. This gives the standard RREF up to the row permutation specified by the pivots.
+Methods 0, 2 and 3 may choose different bases of the column space. The pivot list, reduced matrix and kernel basis can therefore change with the method. Use `--method 0` for the previous default (right and left search). Method 2 starts with method 0 and switches to method 1 when a batch contains fewer pivots than the number of columns divided by 100 (integer division).
+
+With `--method 1` and the default column weights, the pivot columns are the **leftmost** independent ones. This gives the standard RREF up to row permutation. In the C++ API, custom weights order eligible columns by weight, then column index. Negative weights exclude columns from pivot selection.
+
+Right search (RW) keeps the greedy set of pivot columns $P$ in each batch. Let $\ell(r)$ be the first eligible column of row $r$. Working from right to left in column priority order, RW chooses a row that minimizes
+
+$$
+W(c) = \min_{r:\,\ell(r)=c} \left(\operatorname{nnz}(r) + \sum_{j \in (P \cap \operatorname{supp}(r)) \setminus \{c\}} W(j)\right).
+$$
+
+Each term in the sum estimates the work triggered by another pivot in the same batch. Ties favor shorter rows, then smaller row indices. Elimination proceeds from left to right within the batch.
 
 With `--method 3`, each eligible column chooses the shortest active row containing it. Each row chooses the eligible column with the fewest nonzeros, counting both active rows and earlier pivot rows that will participate in back substitution. Each batch contains only pairs that choose each other. Row ties use the row index. Column ties use the column weight and then the column index. Negative weights exclude a column from pivot selection.
 
@@ -74,10 +84,9 @@ Optional arguments:
   -k, --kernel                     output the kernel (null vectors)
   -m, --method                     method of RREF:
                                    0: right and left search (permuted)
-                                   1: only right search: the leftmost pivot columns, i.e. the standard RREF,
-                                      when the column weights are the default
-                                   2: hybrid (permuted)
-                                   3: mutual search using full column nnz (permuted) [default: 0]
+                                   1: right search with recursive row costs (standard RREF up to row permutation)
+                                   2: hybrid of methods 0 and 1 (permuted)
+                                   3: mutual search using full column nnz (permuted) [default: 3]
   -op, --output-pivots             output pivots
   -F, --field                      QQ: rational field
                                    Zp or Fp: Z/p for a prime p [default: "QQ"]
@@ -137,7 +146,7 @@ WXF has its own entry points in the header-only library, `sparse_mat_read_wxf` a
 
 #### Mathematica API
 
-The Mathematica package [SparseRREF.wl](SparseRREF.wl) calls the functions exported in [sprreflink.cpp](sprreflink.cpp). Use `"Method" -> "Mutual"` or `"Method" -> 3` for mutual search. The default remains `"RightAndLeft"`.
+The Mathematica package [SparseRREF.wl](SparseRREF.wl) calls the functions exported in [sprreflink.cpp](sprreflink.cpp). The default is `"Method" -> "Mutual"` (3). Use `"RightAndLeft"` (0) for the previous default, `"Right"` (1) for standard RREF up to row permutation, or `"Hybrid"` (2) for hybrid search.
 
 Example usage:
 ```mathematica
