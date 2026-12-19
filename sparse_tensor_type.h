@@ -2067,7 +2067,7 @@ namespace SparseRREF {
 			data.dims = new_dims;
 
 			auto method = [&](size_t ss, size_t ee) {
-				std::vector<size_t> index_new(rank());
+				index_v index_new(rank());
 				for (size_t i = ss; i < ee; i++) {
 					auto ptr = index(i);
 					for (size_t j = 0; j < rank(); j++)

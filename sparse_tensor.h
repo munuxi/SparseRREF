@@ -15,6 +15,10 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <map>
+#include <memory>
+#include <optional>
+#include <unordered_map>
 
 namespace SparseRREF {
 	// Visiting both operands in lexicographic order keeps the product sorted.
@@ -536,20 +540,22 @@ namespace SparseRREF {
 		auto val_B_at = [&](const size_t k) -> const T& { return idB ? B.val(k) : val_B[k]; };
 
 		// the runs of B: consecutive entries that share the contract tuple
-		std::vector<size_t> rowptrB;
-		rowptrB.push_back(0);
-		if (keyed_contract) {
-			for (size_t k = 1; k < B.nnz(); k++) {
-				if (key_contract_B[k] != key_contract_B[k - 1])
-					rowptrB.push_back(k);
-			}
-		}
-		else {
-			for (size_t k = 1; k < B.nnz(); k++) {
-				if (lexico_compare(index_B_cache.data() + (k - 1) * i1i2_size,
-					index_B_cache.data() + k * i1i2_size, i1i2_size) != 0)
-					rowptrB.push_back(k);
-			}
+		auto compare_free = [&](size_t a, size_t b) {
+			if (keyed_leftB)
+				return key_leftB_at(a) < key_leftB_at(b) ? -1 : key_leftB_at(a) > key_leftB_at(b) ? 1 : 0;
+			return lexico_compare(index_leftB_cache.data() + a * left_size_B,
+				index_leftB_cache.data() + b * left_size_B, left_size_B);
+		};
+		std::vector<size_t> rowptrB{ 0 };
+		bool distinct_B = true;
+		for (size_t k = 1; k < B.nnz(); k++) {
+			const bool new_run = keyed_contract ? key_contract_B[k] != key_contract_B[k - 1]
+				: lexico_compare(index_B_cache.data() + (k - 1) * i1i2_size,
+					index_B_cache.data() + k * i1i2_size, i1i2_size) != 0;
+			if (new_run)
+				rowptrB.push_back(k);
+			else if (distinct_B && left_size_B && compare_free(k - 1, k) == 0)
+				distinct_B = false;
 		}
 		rowptrB.push_back(B.nnz());
 
@@ -767,8 +773,9 @@ namespace SparseRREF {
 				if (m == 0)
 					continue;
 
-				// a run holds ordered distinct free tuples, so a row that reaches one is written as is
-				if (m == 1 && left_size_B > 0) {
+				// The one- and two-run shortcuts require distinct tuples within each run.
+				// The accumulator and heap also sum duplicate input coordinates.
+				if (m == 1 && left_size_B > 0 && distinct_B) {
 					for (size_t ptrB = run_first[0]; ptrB < run_last[0]; ptrB++)
 						emit(ptrB, scalar_mul(run_val[0], val_B_at(ptrB), F));
 				}
@@ -783,17 +790,10 @@ namespace SparseRREF {
 					emit(0, std::move(entry));
 				}
 				// two runs merge with two pointers, which beats a heap of two entries
-				else if (m == 2) {
+				else if (m == 2 && distinct_B) {
 					size_t p0 = run_first[0], p1 = run_first[1];
-					const bool keyed = keyed_leftB;
 					auto advance = [&](const size_t j, const size_t ptrB) {
 						emit(ptrB, scalar_mul(run_val[j], val_B_at(ptrB), F));
-						};
-					auto compare_free = [&](const size_t a, const size_t b) {
-						if (keyed)
-							return key_leftB_at(a) < key_leftB_at(b) ? -1 : key_leftB_at(a) > key_leftB_at(b) ? 1 : 0;
-						return lexico_compare(index_leftB_cache.data() + a * left_size_B,
-							index_leftB_cache.data() + b * left_size_B, left_size_B);
 						};
 
 					while (p0 < run_last[0] && p1 < run_last[1]) {
@@ -1367,368 +1367,1362 @@ namespace SparseRREF {
 		}
 	}
 
-	// a hash map from a key of a fixed number of size_t to a value of type T, used by einstein_sum to
-	// hold the partial products of the sum: the keys are stored in one flat array so that an entry is
-	// visited without following a pointer and the table grows with a single reallocation. A bucket holds
-	// the high bits of the hash of its entry next to the index of the entry, so that the keys are only
-	// read for the buckets that agree with the hash of the key that is looked up. A key holds one
-	// slot per label of the sum, the value of the label in the entry shifted by the smallest value of that
-	// label plus one: a zero then marks a slot that is not part of the key, either because the label has
-	// not been joined yet or because it has already been summed out, so the key is hashed and compared as
-	// it is, without keeping a list of the labels that are still open.
-	template <typename T>
-	struct einstein_accumulator {
-		size_t keylen = 0;
-		size_t count = 0;
-		std::vector<size_t> keys;
-		std::vector<T> vals;
-		std::vector<uint64_t> buckets;
-
-		void init(const size_t keylen_, const size_t cap) {
-			keylen = keylen_;
-			count = 0;
-			size_t size = 16;
-			while (size < 2 * cap)
-				size *= 2;
-			keys.assign(size * keylen, 0);
-			vals.assign(size, T(0));
-			buckets.assign(size, 0);
-		}
-
-		static size_t mix(const size_t h, const size_t v) {
-			return h ^ (v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2));
-		}
-
-		size_t hash_key(const size_t* key) const {
-			size_t h = 0;
-			for (size_t i = 0; i < keylen; i++)
-				h = mix(h, key[i]);
-			return h;
-		}
-
-		// the index of the entry with this key, which is appended with a zero value when it is new
-		size_t find_or_insert(const size_t* key) {
-			if (4 * (count + 1) > 3 * buckets.size())
-				grow();
-			const size_t mask = buckets.size() - 1;
-			const size_t h = hash_key(key);
-			const uint64_t tag = hash_tag(h);
-			size_t b = h & mask;
-			while (buckets[b] != 0) {
-				if ((buckets[b] & tag_mask) == tag && std::equal(key, key + keylen, entry(bucket_index(buckets[b]))))
-					return bucket_index(buckets[b]);
-				b = (b + 1) & mask;
+	namespace detail {
+		// The blocks share no output coordinates. Concatenate them in parallel
+		// and restore label order if different factors' free axes interleave.
+		template <typename tensor>
+		tensor assemble_sum(std::vector<tensor>& parts, thread_pool* pool, bool ordered = false) {
+			const size_t blocks = parts.size();
+			tensor result(parts.front().dims(), 0);
+			if (blocks == 1) {
+				result = std::move(parts.front());
+				result.shrink_to_fit();
 			}
-			const size_t a = count++;
-			buckets[b] = tag | index_field(a);
-			std::copy(key, key + keylen, entry(a));
-			vals[a] = T(0);
-			return a;
-		}
-
-		// a free bucket is zero, which no entry can be: the index field of an entry is its index plus one
-		static constexpr uint64_t tag_mask = 0xFFFFFFFFull << 32;
-
-		// the number of entries of the table stays far below 2^32: an entry needs more than 32 bytes of
-		// keys and the table keeps a bucket per entry
-		static uint64_t index_field(const size_t a) { return static_cast<uint64_t>(static_cast<uint32_t>(a + 1)); }
-		static size_t bucket_index(const uint64_t b) { return static_cast<size_t>(static_cast<uint32_t>(b - 1)); }
-
-		// the high bits of the hash, used to skip the comparison of the keys of the buckets that hold the
-		// entry of a different key
-		static uint64_t hash_tag(const size_t h) { return static_cast<uint64_t>(h >> 32) << 32; }
-
-		size_t* entry(const size_t i) { return keys.data() + i * keylen; }
-		const size_t* entry(const size_t i) const { return keys.data() + i * keylen; }
-
-		void grow() {
-			const size_t size = 2 * buckets.size();
-			keys.resize(size * keylen);
-			vals.resize(size);
-			buckets.assign(size, 0);
-			const size_t mask = size - 1;
-			for (size_t a = 0; a < count; a++) {
-				const size_t h = hash_key(entry(a));
-				size_t b = h & mask;
-				while (buckets[b] != 0)
-					b = (b + 1) & mask;
-				buckets[b] = hash_tag(h) | index_field(a);
+			else {
+				std::vector<size_t> offsets(blocks + 1);
+				for (size_t i = 0; i < blocks; i++)
+					offsets[i + 1] = offsets[i] + parts[i].nnz();
+				result.data.reserve(offsets.back(), /*for_overwrite=*/true);
+				result.resize(offsets.back());
+				pool->detach_sequence(size_t(0), blocks, [&](size_t i) {
+					auto part = std::move(parts[i]);
+					if (!part.nnz())
+						return;
+					std::copy_n(part.index(0), part.nnz() * part.rank(), result.index(offsets[i]));
+					std::move(part.data.valptr, part.data.valptr + part.nnz(), result.data.valptr + offsets[i]);
+				});
+				pool->wait();
 			}
+			if (!ordered && !result.is_ordered_by())
+				result.sort_indices(pool);
+			return result;
 		}
-	};
 
-	// tensors {A,B,...}
-	// index_sets {{i1,j1,...}, {i2,j2,...}, ...}
-	// |{i1,j1,...}| = A.rank(), |{i2,j2,...}| = B.rank(), ...
-	// index with the same number will be contracted
-	// and the other indices will be sorted
-	// a label repeated inside a single index set is contracted as well, so A_{i,i} is the trace of A
+		// A bounded histogram estimates how many entries a matching key will
+		// visit. Collisions only affect scheduling, never the actual join.
+		inline constexpr size_t join_buckets = 1u << 16;
 
-	// e.g. D = einstein_sum({ A,B,C }, { {0,1,4}, {2,1}, {2,3} })
-	// D_{i0,i3,i4} = sum_{i1,i2} A_{i0,i1,i4} B_{i2,i1} C_{i2,i3}
+		// Cut only between output rows. Keep the prefix sum small even when
+		// there are millions of rows, and never split a single large row.
+		inline std::vector<size_t> join_blocks(size_t rows, size_t workers, auto row_work) {
+			if (workers <= 1 || rows <= 1)
+				return { 0, rows };
+			const size_t stride = 1 + (rows - 1) / 4096;
+			std::vector<double> prefix{ 0 };
+			prefix.reserve(rows / stride + 2);
+			for (size_t i = 0; i < rows; i += stride) {
+				double work = 0;
+				for (size_t r = i; r < std::min(rows, i + stride); r++)
+					work += row_work(r);
+				prefix.push_back(prefix.back() + work);
+			}
+			const double total = prefix.back();
+			const size_t blocks = static_cast<size_t>(std::min<double>(4 * workers, 1 + total / join_parallel_threshold));
+			std::vector<size_t> bounds{ 0 };
+			for (size_t i = 1; i < blocks; i++) {
+				auto it = std::lower_bound(prefix.begin(), prefix.end(), total * i / blocks);
+				const size_t pos = (it - prefix.begin()) * stride;
+				if (pos > bounds.back() && pos < rows)
+					bounds.push_back(pos);
+			}
+			bounds.push_back(rows);
+			return bounds;
+		}
 
-	// The tensors are joined one at a time with a hash join: the entries of the tensor that is being joined
-	// are looked up by their values on the labels they have in common with the partial products, so the
-	// work is proportional to the number of partial products that really match an entry, and not to the
-	// product of the numbers of rows of the tensors as walking the whole cartesian product would be. A
-	// label is summed out as soon as no tensor below can hold it anymore.
+		// A path has one group of contracted axes between each pair of neighbors.
+		template <typename index_t, typename T>
+		std::optional<sparse_tensor<T, index_t, SPARSE_COO>> chain_sum(
+			std::vector<sparse_tensor<T, index_t, SPARSE_COO>*> tensors,
+			const auto& locations, const field_t& F, thread_pool* pool) {
+			using tensor = sparse_tensor<T, index_t, SPARSE_COO>;
+			using indices = std::vector<size_t>;
+			size_t n = tensors.size();
+			struct layer {
+				indices in, free, out, dst;
+				indices perm, rowptr;
+				indices column, rep, next;
+			};
+			std::vector<std::map<size_t, indices>> edges(n);
+			std::vector<layer> stages(n);
+			indices dims;
+			for (const auto& [label, loc] : locations) {
+				const auto [i, axis] = loc.front();
+				if (loc.size() == 1) {
+					stages[i].free.push_back(axis);
+					stages[i].dst.push_back(dims.size());
+					dims.push_back(tensors[i]->dim(axis));
+					continue;
+				}
+				if (loc.size() != 2)
+					return std::nullopt;
+				const auto [j, other] = loc.back();
+				if (i == j || tensors[i]->dim(axis) != tensors[j]->dim(other))
+					return std::nullopt;
+				edges[i][j].push_back(axis);
+				edges[j][i].push_back(other);
+				if (edges[i].size() > 2 || edges[j].size() > 2)
+					return std::nullopt;
+			}
+
+			// Follow the path even if the caller supplied the factors out of order.
+			// Leave a fully contracted endpoint at the tail if possible.
+			size_t head = n;
+			for (size_t i = 0; i < n; i++)
+				if (edges[i].size() == 1 && (head == n || stages[head].free.empty()))
+					head = i;
+			if (head == n)
+				return std::nullopt;
+			indices path{ head };
+			while (!edges[path.back()].empty()) {
+				const auto i = path.back(), j = edges[i].begin()->first;
+				stages[i].out = std::move(edges[i].begin()->second);
+				stages[j].in = std::move(edges[j].at(i));
+				edges[j].erase(i);
+				path.push_back(j);
+			}
+			if (path.size() != n)
+				return std::nullopt;
+			permute(path, tensors.data());
+			permute(path, stages.data());
+
+			auto reverse_path = [&] {
+				std::reverse(tensors.begin(), tensors.begin() + n);
+				std::reverse(stages.begin(), stages.begin() + n);
+				for (size_t i = 0; i < n; i++)
+					std::swap(stages[i].in, stages[i].out);
+			};
+
+			// A fully contracted tail can only remove coordinates from its neighbor.
+			// Fold it once, instead of repeating that work for every left prefix.
+			tensor ends[2];
+			size_t side = 0;
+			while (n > 2 && (stages[n - 1].free.empty() || stages.front().free.empty())) {
+				if (!stages[n - 1].free.empty()) {
+					reverse_path();
+					side = 1;
+				}
+				auto& tail = ends[side];
+				auto& s = stages[n - 2];
+				tail = tensor_contract(*tensors[n - 2], *tensors[n - 1], s.out, stages[n - 1].in, F, pool);
+				if (!tail.nnz())
+					return tensor(dims);
+				for (auto axes : { &s.in, &s.free })
+					for (auto& axis : *axes)
+						axis -= std::count_if(s.out.begin(), s.out.end(), [axis](size_t j) { return j < axis; });
+				s.out.clear();
+				--n;
+				tensors[n - 1] = &tail;
+			}
+			if (n == 2) {
+				auto result = tensor_contract(*tensors[0], *tensors[1], stages[0].out, stages[1].in, F, pool);
+				// The binary operation preserves operand axis order. Restore label order.
+				indices perm(dims.size());
+				for (size_t i = 0; i < n; i++) {
+					const auto& s = stages[i];
+					auto order = perm_init(s.free.size());
+					std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return s.free[a] < s.free[b]; });
+					for (size_t j = 0; j < order.size(); j++)
+						perm[s.dst[order[j]]] = (i ? stages[0].free.size() : 0) + j;
+				}
+				if (!is_identity_perm(perm))
+					result.transpose_replace(perm, pool);
+				return result;
+			}
+
+			// Compare the two possible first products by counting matching
+			// pairs, without multiplying coefficients or storing either product.
+			auto cost = [&](size_t i, size_t j, const indices& left, const indices& right) {
+				const auto mask = std::bit_ceil(std::min(join_buckets, tensors[j]->nnz())) - 1;
+				auto bucket = [mask](const auto* x, const indices& axes) {
+					size_t h = 0;
+					for (size_t k : axes)
+						h = h * 1000003 + static_cast<size_t>(x[k]);
+					return h & mask;
+				};
+				std::vector<size_t> freq(mask + 1);
+				for (size_t e = 0; e < tensors[j]->nnz(); e++)
+					++freq[bucket(tensors[j]->index(e), right)];
+				double work = 0;
+				for (size_t e = 0; e < tensors[i]->nnz(); e++)
+					work += freq[bucket(tensors[i]->index(e), left)];
+				// Prefer the leading output axis when the costs are close.
+				return stages[i].dst.front() == 0 ? work : 2 * work;
+			};
+			if (cost(n - 1, n - 2, stages[n - 1].in, stages[n - 2].out) <
+				cost(0, 1, stages[0].out, stages[1].in))
+				reverse_path();
+
+			// Number rows by the incoming labels, and columns by the free and
+			// outgoing labels. Only tuples present in the input occupy a slot.
+			constexpr size_t missing = std::numeric_limits<size_t>::max();
+			size_t width = 0;
+			for (size_t i = n; i-- > 0;) {
+				const auto& a = *tensors[i];
+				auto& s = stages[i];
+				indices suffix = s.free;
+				suffix.insert(suffix.end(), s.out.begin(), s.out.end());
+				indices order = s.in;
+				order.insert(order.end(), suffix.begin(), suffix.end());
+				s.perm = a.gen_perm(order, pool);
+				const auto& row_axes = i ? s.in : s.free;
+				s.rowptr.push_back(0);
+				for (size_t j = 1; j < a.nnz(); j++)
+					if (lexico_compare(a.index(s.perm[j - 1]), a.index(s.perm[j]), row_axes))
+						s.rowptr.push_back(j);
+				s.rowptr.push_back(a.nnz());
+
+				// Resolve a link once, even when many different prefixes reach it.
+				auto lookup = [&](size_t e) {
+					const auto& r = stages[i + 1];
+					auto compare = [&](size_t k) {
+						auto x = a.index(e);
+						auto y = tensors[i + 1]->index(r.perm[r.rowptr[k]]);
+						for (size_t l = 0; l < s.out.size(); l++) {
+							if (x[s.out[l]] < y[r.in[l]]) return -1;
+							if (x[s.out[l]] > y[r.in[l]]) return 1;
+						}
+						return 0;
+					};
+					size_t lo = 0, hi = r.rowptr.size() - 1;
+					while (lo < hi) {
+						size_t mid = lo + (hi - lo) / 2;
+						if (compare(mid) > 0) lo = mid + 1;
+						else hi = mid;
+					}
+					return lo + 1 < r.rowptr.size() && compare(lo) == 0 ? lo : missing;
+				};
+				if (i == 0) {
+					s.next.resize(a.nnz());
+					for (size_t e = 0; e < a.nnz(); e++)
+						s.next[e] = lookup(e);
+					break;
+				}
+				order = suffix;
+				order.insert(order.end(), s.in.begin(), s.in.end());
+				auto perm = a.gen_perm(order, pool);
+				s.column.resize(a.nnz());
+				for (auto e : perm) {
+					if (s.rep.empty() || lexico_compare(a.index(s.rep.back()), a.index(e), suffix)) {
+						s.rep.push_back(e);
+						if (i + 1 < n)
+							s.next.push_back(lookup(e));
+					}
+					s.column[e] = s.rep.size() - 1;
+				}
+				width += s.rep.size();
+			}
+
+			const auto& a = *tensors.front();
+			const auto& first = stages.front();
+			const size_t rows = first.rowptr.size() - 1;
+			// Bound the additional per-worker accumulators, even for very wide chains.
+			const size_t max_workers = std::max<size_t>(1, (64u << 20) / (sizeof(T) + 1) / width);
+			const size_t limit = pool ? std::min<size_t>(pool->get_thread_count(), max_workers) : 1;
+			const auto bounds = join_blocks(rows, limit, [&](size_t r) {
+				const auto& ptr = stages[1].rowptr;
+				double work = first.rowptr[r + 1] - first.rowptr[r];
+				for (size_t p = first.rowptr[r]; p < first.rowptr[r + 1]; p++) {
+					const auto row = first.next[first.perm[p]];
+					if (row != missing)
+						work += ptr[row + 1] - ptr[row];
+				}
+				return work;
+			});
+			const size_t blocks = bounds.size() - 1, workers = std::min(limit, blocks);
+			std::vector<tensor> parts(blocks);
+			auto run = [&](size_t worker) {
+				std::vector<nonzero_cols> active;
+				active.reserve(n);
+				dense_cache_t<T> buffer(width);
+				std::vector<T*> sums(n);
+				size_t offset = 0;
+				for (size_t i = 0; i < n; i++) {
+					active.emplace_back(stages[i].rep.size());
+					sums[i] = buffer.data() + offset;
+					offset += stages[i].rep.size();
+				}
+				std::vector<index_t> index(dims.size());
+				auto set_free = [&](size_t i, size_t e) {
+					const auto& s = stages[i];
+					for (size_t j = 0; j < s.free.size(); j++)
+						index[s.dst[j]] = tensors[i]->index(e)[s.free[j]];
+				};
+				auto add = [&](size_t i, size_t row, const T& factor) {
+					if (row == missing || factor == 0)
+						return;
+					const auto& s = stages[i];
+					const auto& b = *tensors[i];
+					for (size_t j = s.rowptr[row]; j < s.rowptr[row + 1]; j++) {
+						const size_t e = s.perm[j], x = s.column[e];
+						if (i + 1 < n && s.next[x] == missing)
+							continue;
+						auto v = scalar_mul(factor, b.val(e), F);
+						if (active[i].test(x))
+							sums[i][x] = scalar_add(sums[i][x], v, F);
+						else {
+							active[i].insert(x);
+							sums[i][x] = std::move(v);
+						}
+					}
+				};
+				for (size_t block = worker; block < blocks; block += workers) {
+					auto& result = parts[block];
+					result = tensor(dims);
+					// A column is (free tuple, outgoing tuple). Finish the sum over
+					// incoming labels before passing a coefficient to the next layer.
+					// When the free tuple changes, drain that layer before changing
+					// the prefix. No intermediate tensor survives across prefixes.
+					auto flush = [&](auto& self, size_t i) -> void {
+						const auto& s = stages[i];
+						const auto& b = *tensors[i];
+						size_t last = missing;
+						active[i].enumerate_and_clear([&](size_t, size_t x) {
+							const auto& v = sums[i][x];
+							if (v == 0)
+								return;
+							const size_t e = s.rep[x];
+							if (i + 1 == n) {
+								set_free(i, e);
+								result.push_back(index, v);
+							}
+							else {
+								if (last == missing || lexico_compare(b.index(last), b.index(e), s.free)) {
+									if (last != missing)
+										self(self, i + 1);
+									set_free(i, e);
+									last = e;
+								}
+								add(i + 1, s.next[x], v);
+							}
+						});
+						if (last != missing)
+							self(self, i + 1);
+					};
+					for (size_t r = bounds[block]; r < bounds[block + 1]; r++) {
+						set_free(0, first.perm[first.rowptr[r]]);
+						for (size_t p = first.rowptr[r]; p < first.rowptr[r + 1]; p++) {
+							size_t e = first.perm[p];
+							add(1, first.next[e], a.val(e));
+						}
+						flush(flush, 1);
+					}
+				}
+			};
+			if (workers > 1) {
+				pool->detach_sequence(size_t(0), workers, run);
+				pool->wait();
+			}
+			else
+				run(0);
+			return assemble_sum(parts, pool);
+		}
+
+		using label_map = std::map<size_t, std::vector<std::pair<size_t, size_t>>>;
+
+		inline label_map locate_axes(const std::vector<std::vector<size_t>>& labels) {
+			label_map locations;
+			for (size_t i = 0; i < labels.size(); i++)
+				for (size_t j = 0; j < labels[i].size(); j++)
+					locations[labels[i][j]].emplace_back(i, j);
+			return locations;
+		}
+
+		template <typename index_t, typename T>
+		sparse_tensor<T, index_t, SPARSE_COO> join_sum(
+			const std::vector<sparse_tensor<T, index_t, SPARSE_COO>*>& tensors,
+			const label_map& locations, const field_t& F, thread_pool* pool) {
+			using tensor = sparse_tensor<T, index_t, SPARSE_COO>;
+			using indices = std::vector<size_t>;
+			using axis = std::pair<size_t, size_t>;
+			const size_t nt = tensors.size();
+			const bool empty = std::any_of(tensors.begin(), tensors.end(), [](const auto* a) { return !a->nnz(); });
+
+			// Keep one sorted permutation per input. A shared label narrows a
+			// contiguous range in every participating input at the same time.
+			struct factor {
+				indices free, dst, shared, order, perm, column, rep;
+				std::vector<axis> diagonal;
+				size_t last = 0;
+			};
+			struct step {
+				std::vector<axis> axes;
+				indices finish, sums, boundary;
+				size_t parent = 0, next = 0, depth = 0, extent = 0, slots = 0;
+				size_t support = std::numeric_limits<size_t>::max();
+				bool emits = false, reuse = false;
+			};
+			std::vector<factor> factors(nt);
+			std::vector<step> plan(1); // virtual root
+			std::vector<axis> free_axes;
+			indices dims;
+			size_t anchor = nt;
+			for (const auto& [label, loc] : locations) {
+				if (loc.size() == 1) {
+					const auto [i, j] = loc.front();
+					free_axes.push_back(loc.front());
+					factors[i].free.push_back(j);
+					factors[i].dst.push_back(dims.size());
+					dims.push_back(tensors[i]->dim(j));
+					if (anchor == nt || tensors[i]->nnz() > tensors[anchor]->nnz())
+						anchor = i;
+					continue;
+				}
+				std::vector<axis> axes;
+				for (const auto& [i, j] : loc) {
+					if (!axes.empty() && axes.back().first == i)
+						factors[i].diagonal.emplace_back(axes.back().second, j);
+					else
+						axes.emplace_back(i, j);
+				}
+				if (axes.size() > 1) {
+					for (auto [i, j] : axes)
+						factors[i].shared.push_back(plan.size());
+					auto [i, j] = axes.front();
+					auto& node = plan.emplace_back();
+					node.extent = tensors[i]->dim(j);
+					node.axes = std::move(axes);
+				}
+			}
+			if (empty)
+				return tensor(dims);
+
+			// Prefer labels with small observed support, especially when several
+			// participating factors have already been restricted by an ancestor.
+			// Sample coordinates only. Declared dimensions can be arbitrarily wide.
+			if (plan.size() > 2) {
+				std::vector<index_t> sample;
+				for (auto& s : plan) {
+					for (auto [i, j] : s.axes) {
+						const auto& a = *tensors[i];
+						const size_t n = std::min<size_t>(a.nnz(), 512);
+						sample.clear();
+						for (size_t k = 0; k < n; k++)
+							sample.push_back(a.index(k * a.nnz() / n)[j]);
+						if (!std::is_sorted(sample.begin(), sample.end()))
+							std::sort(sample.begin(), sample.end());
+						const size_t distinct = std::unique(sample.begin(), sample.end()) - sample.begin();
+						s.support = std::min(s.support, distinct);
+						if (s.support == 1)
+							break;
+					}
+				}
+			}
+			auto score = [&](size_t u) {
+				size_t bound = 0;
+				for (auto [i, j] : plan[u].axes)
+					bound += i == anchor || factors[i].last != 0;
+				return std::tuple{ nt - bound, plan[u].support, nt - plan[u].axes.size(), plan[u].axes.front() };
+			};
+
+			// Keep the traversal depth first. All labels of a factor must lie
+			// on one path so that closed subtrees can be summed independently.
+			indices order;
+			auto visit = [&](auto& self, size_t u, size_t parent) -> void {
+				plan[u].parent = parent;
+				plan[u].depth = plan[parent].depth + 1;
+				order.push_back(u);
+				for (auto [i, j] : plan[u].axes) {
+					factors[i].order.push_back(j);
+					factors[i].last = u;
+				}
+				for (;;) {
+					size_t best = 0;
+					for (auto [i, j] : plan[u].axes)
+						for (size_t v : factors[i].shared)
+							if (!plan[v].depth && (!best || score(v) < score(best)))
+								best = v;
+					if (!best)
+						break;
+					self(self, best, u);
+				}
+			};
+			while (order.size() + 1 < plan.size()) {
+				size_t best = 0;
+				for (size_t u = 1; u < plan.size(); u++)
+					if (!plan[u].depth && (!best || score(u) < score(best)))
+						best = u;
+				visit(visit, best, 0);
+			}
+
+			indices leaves;
+			for (size_t i = 0; i < nt; i++) {
+				auto& f = factors[i];
+				if (i == anchor)
+					f.order.insert(f.order.begin(), f.free.begin(), f.free.end());
+				else
+					f.order.insert(f.order.end(), f.free.begin(), f.free.end());
+				if (i == anchor || f.free.empty())
+					plan[f.last].finish.push_back(i);
+				else {
+					plan[f.last].emits = true;
+					leaves.push_back(i);
+				}
+				const auto& a = *tensors[i];
+				const bool full = f.order.size() == a.rank();
+				f.perm = full ? a.gen_perm(f.order, pool) : perm_init(a.nnz());
+				std::erase_if(f.perm, [&](size_t e) {
+					if (a.val(e) == 0)
+						return true;
+					for (auto [j, k] : f.diagonal)
+						if (a.index(e)[j] != a.index(e)[k])
+							return true;
+					return false;
+				});
+				if (f.perm.empty())
+					return tensor(dims);
+				auto less = [&](size_t x, size_t y) { return lexico_compare(a.index(x), a.index(y), f.order) < 0; };
+				if (!full && !std::is_sorted(f.perm.begin(), f.perm.end(), less))
+					parallel_sort(f.perm.begin(), f.perm.end(), less, pool);
+			}
+
+			// Link the steps that contribute coordinates. All other steps are
+			// independent sums, evaluated at the point where their inputs are fixed.
+			size_t next = 0;
+			for (size_t j = order.size(); j-- > 0;) {
+				const size_t u = order[j];
+				auto& s = plan[u];
+				auto& parent = plan[s.parent];
+				if (s.emits) {
+					parent.emits = true;
+					s.next = next;
+					next = u;
+				}
+				else {
+					parent.sums.push_back(u);
+					// A closed sum depends only on the ancestor labels occurring in
+					// its factors. Cache it only if some outer loop can reuse it.
+					for (size_t i : s.finish) {
+						const auto& labels = factors[i].shared;
+						s.boundary.insert(s.boundary.end(), labels.begin(), labels.end());
+						if (i == anchor)
+							s.boundary.push_back(0);
+					}
+					std::erase(s.boundary, u);
+					std::sort(s.boundary.begin(), s.boundary.end());
+					s.boundary.erase(std::unique(s.boundary.begin(), s.boundary.end()), s.boundary.end());
+					s.reuse = s.boundary.size() < s.depth - 1 + (anchor != nt);
+					parent.boundary.insert(parent.boundary.end(), s.boundary.begin(), s.boundary.end());
+				}
+			}
+			plan[0].next = next;
+
+			// Each output prefix belongs to one block. For a scalar, splitting a
+			// single factor's entries is sufficient by linearity.
+			indices rows{ 0 };
+			if (anchor != nt) {
+				const auto& f = factors[anchor];
+				const auto& a = *tensors[anchor];
+				for (size_t j = 1; j < f.perm.size(); j++)
+					if (lexico_compare(a.index(f.perm[j - 1]), a.index(f.perm[j]), f.free))
+						rows.push_back(j);
+				rows.push_back(f.perm.size());
+			}
+			const size_t pivot = anchor != nt ? anchor : (order.empty() ? 0 : plan[order.front()].axes.front().first);
+			const size_t count = anchor == nt ? factors[pivot].perm.size() : rows.size() - 1;
+			// The first shared coordinate is known for every pivot entry.
+			// Its matching slice lengths distinguish wide joins from cheap scans.
+			indices bounds{ 0, count };
+			if (order.empty()) {
+				double product = 1;
+				for (size_t i : leaves)
+					product *= factors[i].perm.size();
+				bounds = join_blocks(count, pool ? pool->get_thread_count() : 1, [&](size_t r) {
+					return anchor == nt ? 1.0 : rows[r + 1] - rows[r] + product;
+				});
+			}
+			else if (pool && count > 1) {
+				const auto& axes = plan[order.front()].axes;
+				size_t pivot_axis = 0, size = 1;
+				for (auto [i, j] : axes) {
+					if (i == pivot)
+						pivot_axis = j;
+					else
+						size = std::max(size, factors[i].perm.size());
+				}
+				const size_t mask = std::bit_ceil(std::min(size, join_buckets)) - 1;
+				auto bucket = [&](size_t i, size_t j, size_t e) {
+					return static_cast<size_t>(tensors[i]->index(e)[j]) & mask;
+				};
+				// Free slices form a Cartesian product. Closed factors
+				// contribute scan work but no additional output coordinates.
+				std::vector<double> products(mask + 1, 1);
+				indices scans(mask + 1), lengths(mask + 1);
+				for (auto [i, j] : axes) {
+					if (i == pivot)
+						continue;
+					std::fill(lengths.begin(), lengths.end(), 0);
+					for (size_t e : factors[i].perm)
+						++lengths[bucket(i, j, e)];
+					for (size_t k = 0; k <= mask; k++) {
+						if (factors[i].free.empty())
+							scans[k] += lengths[k];
+						else
+							products[k] *= lengths[k];
+					}
+				}
+				bounds = join_blocks(count, pool->get_thread_count(), [&](size_t r) {
+					const size_t first = anchor == nt ? r : rows[r];
+					const size_t last = anchor == nt ? r + 1 : rows[r + 1];
+					double work = last - first;
+					for (size_t p = first; p < last; p++) {
+						const size_t k = bucket(pivot, pivot_axis, factors[pivot].perm[p]);
+						work += scans[k] + products[k];
+					}
+					return work;
+				});
+			}
+			const size_t blocks = bounds.size() - 1;
+
+			// Only labels crossing the boundary of a closed sum can affect it.
+			// Use direct slots for small boundaries and a bounded hash table otherwise.
+			const size_t memo_budget = (8u << 20) / plan.size();
+			plan[0].extent = count;
+			for (auto& s : plan) {
+				if (!s.reuse)
+					continue;
+				s.slots = 1;
+				for (size_t u : s.boundary) {
+					const size_t n = plan[u].extent;
+					if (!n || n > memo_budget / sizeof(std::optional<T>) / s.slots) {
+						s.slots = 0;
+						break;
+					}
+					s.slots *= n;
+				}
+			}
+
+			// If a prefix fixes every shared label leading to a free axis,
+			// each output can be written immediately, even in very wide spaces.
+			bool reduce = plan[0].next != 0;
+			if (reduce && count == factors[anchor].perm.size()) {
+				const auto& shared = factors[anchor].shared;
+				reduce = false;
+				for (size_t u = plan[0].next; u; u = plan[u].next)
+					if (std::find(shared.begin(), shared.end(), u) == shared.end())
+						reduce = true;
+			}
+
+			// Rank a leaf's free tuples once. Mixed-radix column numbers then
+			// identify complete output suffixes, independent of the contracted axes.
+			std::sort(leaves.begin(), leaves.end(), [&](size_t i, size_t j) {
+				return factors[i].dst.front() < factors[j].dst.front();
+			});
+			// Rows are traversed in anchor order, then in compressed column order.
+			indices traversal;
+			if (anchor != nt)
+				traversal = factors[anchor].dst;
+			for (size_t i : leaves)
+				traversal.insert(traversal.end(), factors[i].dst.begin(), factors[i].dst.end());
+			const bool natural = is_identity_perm(traversal);
+
+			const size_t workers = pool ? std::min(blocks, size_t(pool->get_thread_count())) : 1;
+			const size_t max_width = (64u << 20) / workers / (sizeof(T) + 1);
+			size_t width = (reduce || !natural) ? 1 : 0;
+			for (size_t i : leaves) {
+				if (!width)
+					break;
+				auto& f = factors[i];
+				const auto& a = *tensors[i];
+				// A single small axis is already a column number.
+				if (f.free.size() == 1 && a.dim(f.free[0]) <= max_width / width &&
+					a.dim(f.free[0]) <= 4 * f.perm.size()) {
+					size_t j = f.free[0], dim = a.dim(j);
+					f.rep.resize(dim);
+					f.column.reserve(f.perm.size());
+					for (size_t e : f.perm) {
+						const auto x = static_cast<size_t>(a.index(e)[j]);
+						if (x >= dim)
+							break;
+						f.column.push_back(x);
+						f.rep[x] = e;
+					}
+					if (f.column.size() == f.perm.size()) {
+						width *= dim;
+						continue;
+					}
+					f.rep.clear();
+				}
+				auto cols = perm_init(f.perm.size());
+				auto less = [&](size_t x, size_t y) {
+					return lexico_compare(a.index(f.perm[x]), a.index(f.perm[y]), f.free) < 0;
+				};
+				if (!std::is_sorted(cols.begin(), cols.end(), less))
+					parallel_sort(cols.begin(), cols.end(), less, pool);
+				f.column.resize(cols.size());
+				for (size_t j : cols) {
+					size_t e = f.perm[j];
+					if (f.rep.empty() || lexico_compare(a.index(f.rep.back()), a.index(e), f.free))
+						f.rep.push_back(e);
+					f.column[j] = f.rep.size() - 1;
+				}
+				width = f.rep.size() <= max_width / width ? width * f.rep.size() : 0;
+			}
+			const bool ordered = natural && (width || !reduce);
+			// Stable placement by the shortest prefix that leaves an ordered suffix.
+			// E.g. for (i,k,j,l) -> (i,j,k,l), only j needs counting within each i.
+			indices groups, cursor;
+			std::vector<uint32_t> row_base, column_key;
+			size_t bins = 1;
+			if (width && !ordered) {
+				const auto pos = perm_inverse(traversal);
+				size_t split = dims.size() - 1;
+				while (split && pos[split - 1] < pos[split])
+					--split;
+				const auto& a = factors[anchor];
+				size_t prefix = 0;
+				while (prefix < a.dst.size() && a.dst[prefix] == prefix)
+					++prefix;
+
+				// A group spanning blocks gets a separate counter per block. No
+				// workers share counters, even when the leading prefix is empty.
+				const indices axes(a.free.begin(), a.free.begin() + prefix);
+				auto row_index = [&](size_t r) { return tensors[anchor]->index(a.perm[rows[r]]); };
+				groups.push_back(0);
+				row_base.resize(count);
+				size_t segment = 0, block = 0;
+				for (size_t r = 1; r < count; r++) {
+					const bool next_group = prefix && lexico_compare(row_index(r - 1), row_index(r), axes);
+					const bool next_block = r == bounds[block + 1];
+					if (next_block)
+						++block;
+					if (next_group || next_block)
+						++segment;
+					if (next_group)
+						groups.push_back(segment);
+					row_base[r] = static_cast<uint32_t>(segment);
+				}
+				groups.push_back(segment + 1);
+
+				// Rank only observed coordinates. A large declared dimension does
+				// not require a large table. Row and column contributions are additive.
+				const size_t limit = (64u << 20) / sizeof(size_t) / groups.back();
+				indices stride(nt, 1), row_key(count);
+				for (size_t l = leaves.size(); l-- > 1;)
+					stride[leaves[l - 1]] = stride[leaves[l]] * factors[leaves[l]].rep.size();
+				column_key.resize(width);
+				while (split > prefix) {
+					// Consecutive axes of one factor form a single observed tuple.
+					const size_t owner = free_axes[split - 1].first;
+					indices tuple;
+					do {
+						tuple.push_back(free_axes[--split].second);
+					} while (split > prefix && free_axes[split - 1].first == owner);
+					std::reverse(tuple.begin(), tuple.end());
+					const auto& f = factors[owner];
+					auto index_at = [&](size_t k) {
+						return owner == anchor ? row_index(k) : tensors[owner]->index(f.rep[k]);
+					};
+					const size_t n = owner == anchor ? count : f.rep.size();
+					auto ids = perm_init(n);
+					auto less = [&](size_t x, size_t y) {
+						return lexico_compare(index_at(x), index_at(y), tuple) < 0;
+					};
+					if (!std::is_sorted(ids.begin(), ids.end(), less))
+						parallel_sort(ids.begin(), ids.end(), less, pool);
+					std::vector<uint32_t> digit(n);
+					size_t radix = 1;
+					for (size_t j = 1; j < n; j++) {
+						if (less(ids[j - 1], ids[j]))
+							++radix;
+						digit[ids[j]] = static_cast<uint32_t>((radix - 1) * bins);
+					}
+					if (radix > limit / bins) {
+						bins = 0;
+						break;
+					}
+					if (owner == anchor) {
+						for (size_t r = 0; r < count; r++)
+							row_key[r] += digit[r];
+					}
+					else {
+						for (size_t c = 0; c < width; c++)
+							column_key[c] += digit[c / stride[owner] % n];
+					}
+					bins *= radix;
+				}
+				if (bins) {
+					for (size_t r = 0; r < count; r++)
+						row_base[r] = static_cast<uint32_t>(row_base[r] * bins + row_key[r]);
+					cursor.resize(groups.back() * bins);
+				}
+				else {
+					// Leave oversized layouts to the bounded group sort below.
+					std::vector<uint32_t>().swap(row_base);
+					std::vector<uint32_t>().swap(column_key);
+					indices().swap(groups);
+				}
+			}
+
+			// Store a prefix just once per row. At most 64 MiB of slots fit the
+			// dense path, so even the widest column number fits in 32 bits.
+			struct row_block {
+				std::vector<uint32_t> columns;
+				std::vector<T> values;
+			};
+			constexpr bool modular = std::is_same_v<T, ulong>;
+			const bool packed = modular && width && width <= UINT16_MAX && F.get_prime() <= UINT16_MAX;
+			std::vector<row_block> rows_out(width ? blocks : 0);
+			indices row_end(width ? count : 0);
+			std::vector<tensor> parts(width ? 0 : blocks);
+			auto set_free = [&](index_t* dst, size_t i, size_t e) {
+				const auto& f = factors[i];
+				for (size_t j = 0; j < f.free.size(); j++)
+					dst[f.dst[j]] = tensors[i]->index(e)[f.free[j]];
+			};
+			auto run = [&](size_t block) {
+				if (!width)
+					parts[block] = tensor(dims);
+				struct range { size_t first, last; };
+				std::vector<range> slice(nt);
+				for (size_t i = 0; i < nt; i++)
+					slice[i] = { 0, factors[i].perm.size() };
+				std::vector<std::vector<range>> saved(plan.size());
+				for (size_t u = 1; u < plan.size(); u++)
+					saved[u].resize(plan[u].axes.size());
+
+				std::vector<index_t> index(dims.size());
+				// Only final coordinates of the current prefix need accumulation.
+				// Delay outer products until every shared label has matched.
+				auto hash = [](const auto& key) {
+					size_t h = 0;
+					for (auto x : key)
+						h ^= static_cast<size_t>(x) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+					return h;
+				};
+				std::unordered_map<std::vector<index_t>, T, decltype(hash)> sums;
+				dense_cache_t<T> values(width);
+				nonzero_cols touched(width);
+				std::vector<std::unordered_map<indices, T, decltype(hash)>> memo(plan.size());
+				std::vector<std::vector<std::optional<T>>> cache(plan.size());
+				std::vector<indices> keys(plan.size());
+				indices bound(plan.size());
+				auto emit = [&](auto& self, size_t l, size_t col, const T& v) -> void {
+					if (l == leaves.size()) {
+						if (width) {
+							auto& sum = values.data()[col];
+							if (touched.test(col))
+								sum = scalar_add(sum, v, F);
+							else {
+								touched.insert(col);
+								sum = v;
+							}
+							return;
+						}
+						if (!reduce) {
+							parts[block].push_back(index, v);
+							return;
+						}
+						auto [it, fresh] = sums.try_emplace(index, v);
+						if (!fresh)
+							it->second = scalar_add(it->second, v, F);
+						return;
+					}
+					const size_t i = leaves[l];
+					const auto& f = factors[i];
+					const auto& a = *tensors[i];
+					for (size_t j = slice[i].first; j < slice[i].last;) {
+						const size_t start = j, e = f.perm[j++];
+						T value = a.val(e);
+						while (j < slice[i].last && (width ? f.column[j] == f.column[start]
+							: !lexico_compare(a.index(e), a.index(f.perm[j]), f.free)))
+							value = scalar_add(value, a.val(f.perm[j++]), F);
+						if (value != 0) {
+							if (!width)
+								set_free(index.data(), i, e);
+							self(self, l + 1, width ? col * f.rep.size() + f.column[start] : 0, scalar_mul(v, value, F));
+						}
+					}
+				};
+
+				auto join = [&](auto& self, size_t u, const T& coeff) -> T {
+					const auto& s = plan[u];
+					auto& key = keys[u];
+					size_t slot = 0;
+					if (s.slots) {
+						if (cache[u].empty())
+							cache[u].resize(s.slots);
+						for (size_t v : s.boundary) {
+							if (bound[v] >= plan[v].extent) {
+								slot = s.slots;
+								break;
+							}
+							slot = slot * plan[v].extent + bound[v];
+						}
+						if (slot < s.slots && cache[u][slot])
+							return *cache[u][slot];
+					}
+					else if (s.reuse) {
+						key.clear();
+						for (size_t v : s.boundary)
+							key.push_back(bound[v]);
+						if (auto it = memo[u].find(key); it != memo[u].end())
+							return it->second;
+					}
+					T total(0);
+					auto match = [&] {
+						T v = coeff;
+						for (size_t i : s.finish) {
+							const auto& perm = factors[i].perm;
+							auto [first, last] = slice[i];
+							T x = tensors[i]->val(perm[first++]);
+							while (first < last)
+								x = scalar_add(x, tensors[i]->val(perm[first++]), F);
+							if (x == 0)
+								return;
+							v = scalar_mul(v, x, F);
+						}
+						for (auto child : s.sums) {
+							auto x = self(self, child, T(1));
+							if (x == 0)
+								return;
+							v = scalar_mul(v, x, F);
+						}
+						if (s.next)
+							self(self, s.next, v);
+						else if (s.emits)
+							emit(emit, 0, 0, v);
+						else
+							total = scalar_add(total, v, F);
+					};
+					if (!u) {
+						match();
+						return total;
+					}
+
+					// Seek all participating slices to the same coordinate. A miss
+					// skips directly to the largest value already seen by another input.
+					const auto& axes = s.axes;
+					auto& old = saved[u];
+					for (size_t k = 0; k < axes.size(); k++)
+						old[k] = slice[axes[k].first];
+					auto intersect = [&] {
+						auto [i0, j0] = axes.front();
+						auto target = tensors[i0]->index(factors[i0].perm[slice[i0].first])[j0];
+						for (;;) {
+							bool found = true;
+							for (size_t k = 0; k < axes.size(); k++) {
+								const auto [i, j] = axes[k];
+								auto& p = slice[i].first;
+								const auto& perm = factors[i].perm;
+								const size_t end = old[k].last;
+								auto at = [&](size_t pos) { return tensors[i]->index(perm[pos])[j]; };
+								if (at(p) < target) {
+									++p;
+									if (p < end && at(p) < target) {
+										auto it = std::lower_bound(perm.begin() + p, perm.begin() + end, target,
+											[&](size_t e, index_t x) { return tensors[i]->index(e)[j] < x; });
+										p = it - perm.begin();
+									}
+									if (p == end)
+										return;
+								}
+								if (at(p) > target) {
+									target = at(p);
+									found = k == 0;
+								}
+							}
+							if (!found)
+								continue;
+							bound[u] = static_cast<size_t>(target);
+							for (size_t k = 0; k < axes.size(); k++) {
+								const auto [i, j] = axes[k];
+								auto& r = slice[i];
+								const auto& perm = factors[i].perm;
+								r.last = r.first + 1;
+								if (r.last < old[k].last && tensors[i]->index(perm[r.last])[j] == target) {
+									auto it = std::upper_bound(perm.begin() + r.last, perm.begin() + old[k].last, target,
+										[&](index_t x, size_t e) { return x < tensors[i]->index(e)[j]; });
+									r.last = it - perm.begin();
+								}
+							}
+							match();
+							for (size_t k = 0; k < axes.size(); k++) {
+								auto& r = slice[axes[k].first];
+								r.first = r.last;
+								if (r.first == old[k].last)
+									return;
+							}
+						}
+					};
+					intersect();
+					for (size_t k = 0; k < axes.size(); k++)
+						slice[axes[k].first] = old[k];
+					if (s.slots) {
+						if (slot < s.slots)
+							cache[u][slot] = total;
+					}
+					else if (s.reuse) {
+						const size_t limit = memo_budget / (64 + sizeof(T) + key.size() * sizeof(size_t));
+						if (memo[u].size() >= limit)
+							memo[u].clear();
+						memo[u].emplace(key, total);
+					}
+					return total;
+				};
+
+				const size_t begin = bounds[block], end = bounds[block + 1];
+				if (anchor == nt) {
+					slice[pivot] = { begin, end };
+					T v = join(join, 0, T(1));
+					if (v != 0)
+						parts[block].push_back(index, v);
+					return;
+				}
+				for (size_t r = begin; r < end; r++) {
+					bound[0] = r;
+					slice[anchor] = { rows[r], rows[r + 1] };
+					if (!width)
+						set_free(index.data(), anchor, factors[anchor].perm[rows[r]]);
+					T v = join(join, 0, T(1));
+					if (width) {
+						auto& part = rows_out[block];
+						const size_t first = part.columns.size();
+						touched.enumerate_and_clear([&](size_t, size_t col) {
+							auto& value = values.data()[col];
+							if (value == 0)
+								return;
+							if constexpr (modular) {
+								if (packed) {
+									part.columns.push_back(uint32_t(col << 16) | uint32_t(value));
+									return;
+								}
+							}
+							part.columns.push_back(uint32_t(col));
+							part.values.push_back(std::move(value));
+						});
+						row_end[r] = part.columns.size();
+						if (!cursor.empty()) {
+							auto* counts = cursor.data() + row_base[r];
+							for (size_t j = first; j < row_end[r]; j++) {
+								const auto col = packed ? part.columns[j] >> 16 : part.columns[j];
+								++counts[column_key[col]];
+							}
+						}
+						continue;
+					}
+					if (v != 0)
+						parts[block].push_back(index, v);
+					for (const auto& [key, x] : sums)
+						if (x != 0)
+							parts[block].push_back(key, x);
+					sums.clear();
+				}
+			};
+
+			if (blocks == 1)
+				run(0);
+			else {
+				pool->detach_sequence(size_t(0), blocks, run);
+				pool->wait();
+			}
+			if (anchor == nt) {
+				T sum(0);
+				for (const auto& part : parts)
+					if (part.nnz())
+						sum = scalar_add(sum, part.val(0), F);
+				tensor result(dims, 1);
+				if (sum != 0)
+					result.push_back(std::vector<index_t>{}, sum);
+				return result;
+			}
+			if (!width)
+				return assemble_sum(parts, pool, ordered);
+
+			// Expand the reduced rows directly into disjoint slices of the final COO.
+			indices offsets(blocks + 1);
+			for (size_t i = 0; i < blocks; i++)
+				offsets[i + 1] = offsets[i] + rows_out[i].columns.size();
+			// Within each bucket keep the original row order across block boundaries.
+			size_t start = 0;
+			if (!cursor.empty()) {
+				for (size_t g = 1; g < groups.size(); g++)
+					for (size_t b = 0; b < bins; b++)
+						for (size_t i = groups[g - 1]; i < groups[g]; i++) {
+							auto& next = cursor[i * bins + b];
+							const size_t size = next;
+							next = start;
+							start += size;
+						}
+			}
+			tensor result(dims, 0);
+			result.data.reserve(offsets.back(), /*for_overwrite=*/true);
+			result.resize(offsets.back());
+			auto write = [&](size_t block) {
+				auto part = std::move(rows_out[block]);
+				auto expand = [&](auto position) {
+					size_t j = 0;
+					for (size_t r = bounds[block]; r < bounds[block + 1]; r++) {
+						const size_t e = factors[anchor].perm[rows[r]];
+						for (; j < row_end[r]; j++) {
+							size_t col = part.columns[j];
+							if (packed)
+								col >>= 16;
+							const size_t pos = position(r, j, col);
+							if (packed)
+								result.val(pos) = part.columns[j] & UINT16_MAX;
+							else
+								result.val(pos) = std::move(part.values[j]);
+							auto dst = result.index(pos);
+							set_free(dst, anchor, e);
+							for (size_t l = leaves.size(); l-- > 1;) {
+								const auto i = leaves[l];
+								const auto& rep = factors[i].rep;
+								set_free(dst, i, rep[col % rep.size()]);
+								col /= rep.size();
+							}
+							set_free(dst, leaves[0], factors[leaves[0]].rep[col]);
+						}
+						row_end[r] += offsets[block];
+					}
+				};
+				if (cursor.empty())
+					expand([&](size_t, size_t j, size_t) { return offsets[block] + j; });
+				else
+					expand([&](size_t r, size_t, size_t col) { return cursor[row_base[r] + column_key[col]]++; });
+			};
+			if (blocks == 1)
+				write(0);
+			else {
+				pool->detach_sequence(size_t(0), blocks, write);
+				pool->wait();
+			}
+			if (ordered || !cursor.empty() || result.is_ordered_by())
+				return result;
+			// Interleaved axes can still share an ordered leading prefix. Sort
+			// each group in place instead of copying the entire COO for a transpose.
+			indices cuts{ 0 };
+			if (factors[anchor].dst.front() == 0) {
+				for (size_t end : row_end)
+					if (end != cuts.back() && end < result.nnz() && result.index(end - 1)[0] != result.index(end)[0])
+						cuts.push_back(end);
+			}
+			if (cuts.size() == 1) {
+				result.sort_indices(pool);
+				return result;
+			}
+			cuts.push_back(result.nnz());
+			auto sort_group = [&](size_t i) {
+				const size_t start = cuts[i];
+				auto perm = perm_init(cuts[i + 1] - start);
+				std::sort(perm.begin(), perm.end(), [&](size_t x, size_t y) {
+					return lexico_compare(result.index(start + x), result.index(start + y), dims.size()) < 0;
+				});
+				permute(perm, result.index(start), dims.size());
+				permute(perm, result.data.valptr + start);
+			};
+			if (pool) {
+				pool->detach_loop(size_t(0), cuts.size() - 1, sort_group);
+				pool->wait();
+			}
+			else
+				for (size_t i = 0; i + 1 < cuts.size(); i++)
+					sort_group(i);
+			return result;
+		}
+
+		// A weight shared by several factors scales just one of them. The
+		// label stays in the join, including any diagonal constraints on it.
+		template <typename index_t, typename T>
+		auto apply_weight(const sparse_tensor<T, index_t, SPARSE_COO>& a, size_t axis,
+			const sparse_tensor<T, index_t, SPARSE_COO>& w, const field_t& F) {
+			std::unordered_map<index_t, T> weights;
+			for (size_t e = 0; e < w.nnz(); e++) {
+				auto [it, inserted] = weights.try_emplace(w.index(e)[0], w.val(e));
+				if (!inserted)
+					it->second = scalar_add(it->second, w.val(e), F);
+			}
+			sparse_tensor<T, index_t, SPARSE_COO> result(a.dims(), a.nnz());
+			for (size_t e = 0; e < a.nnz(); e++) {
+				auto it = weights.find(a.index(e)[axis]);
+				if (it != weights.end() && it->second != 0 && a.val(e) != 0)
+					result.push_back(a.index(e), scalar_mul(a.val(e), it->second, F));
+			}
+			return result;
+		}
+
+		template <typename index_t, typename T>
+		auto component_sum(std::vector<sparse_tensor<T, index_t, SPARSE_COO>*> args,
+			std::vector<std::vector<size_t>> labels, label_map locations, const field_t& F, thread_pool* pool) {
+			using tensor = sparse_tensor<T, index_t, SPARSE_COO>;
+			std::vector<std::unique_ptr<tensor>> owned(args.size());
+			auto replace = [&](size_t i, tensor value) {
+				owned[i] = std::make_unique<tensor>(std::move(value));
+				args[i] = owned[i].get();
+			};
+
+			// Each reduction removes a factor or a local diagonal. Rebuild
+			// the small label map after axis numbers change.
+			auto simplify = [&] {
+				for (const auto& [label, loc] : locations) {
+					if (loc.size() < 2)
+						continue;
+					const auto [i, j] = loc.front();
+					if (i == loc.back().first) {
+						if (loc.size() == 2)
+							replace(i, tensor_contract(*args[i], j, loc.back().second, F, pool));
+						else {
+							// Sum a higher diagonal once, preserving every unrelated axis.
+							label_map projection;
+							for (size_t k = 0; k < labels[i].size(); k++)
+								projection[labels[i][k] == label ? j : k].emplace_back(0, k);
+							replace(i, join_sum<index_t, T>({ args[i] }, projection, F, pool));
+						}
+						std::erase(labels[i], label);
+						return true;
+					}
+
+					size_t w = args.size();
+					for (auto [a, k] : loc)
+						if (args[a]->rank() == 1) {
+							w = a;
+							break;
+						}
+					if (w == args.size())
+						continue;
+					auto [target, axis] = loc.front().first == w ? loc.back() : loc.front();
+					for (auto [a, k] : loc)
+						if (a != w && args[a]->nnz() < args[target]->nnz()) {
+							target = a;
+							axis = k;
+						}
+					if (loc.size() > 2)
+						replace(target, apply_weight(*args[target], axis, *args[w], F));
+					else {
+						if (args[target]->dim(axis) != args[w]->dim(0))
+							continue;
+						replace(target, tensor_contract(*args[target], *args[w], axis, 0, F, pool));
+						labels[target].erase(labels[target].begin() + axis);
+					}
+					args.erase(args.begin() + w);
+					labels.erase(labels.begin() + w);
+					owned.erase(owned.begin() + w);
+					return true;
+				}
+				return false;
+			};
+			while (args.size() > 1) {
+				if (auto result = chain_sum(args, locations, F, pool))
+					return std::move(*result);
+				if (!simplify())
+					break;
+				locations = locate_axes(labels);
+				if (std::any_of(args.begin(), args.end(), [](auto* a) { return !a->nnz(); }))
+					break;
+			}
+			return join_sum(args, locations, F, pool);
+		}
+	} // namespace detail
+
+	// A repeated label is summed once over all of its occurrences, including
+	// diagonal axes in a single tensor. Free axes follow ascending label order.
+	// For example, {{0,1,4}, {2,1}, {2,3}} produces D(i0,i3,i4).
 	template <typename index_t, typename T>
 	sparse_tensor<T, index_t, SPARSE_COO> einstein_sum(
-		const std::vector<sparse_tensor<T, index_t, SPARSE_COO>*> tensors,
-		const std::vector<std::vector<size_t>> index_sets,
+		const std::vector<sparse_tensor<T, index_t, SPARSE_COO>*>& tensors,
+		const std::vector<std::vector<size_t>>& index_sets,
 		const field_t& F, thread_pool* pool = nullptr) {
 
-		using accumulator_t = einstein_accumulator<T>;
-
-		auto nt = tensors.size();
-		if (nt == 0 || nt != index_sets.size()) {
+		using tensor = sparse_tensor<T, index_t, SPARSE_COO>;
+		using indices = std::vector<size_t>;
+		const size_t nt = tensors.size();
+		if (!nt || nt != index_sets.size()) {
 			std::cerr << "Error: einstein_sum: The number of tensors does not match the number of index sets." << std::endl;
-			return sparse_tensor<T, index_t, SPARSE_COO>();
+			return {};
 		}
 		for (size_t i = 0; i < nt; i++) {
 			if (tensors[i]->rank() != index_sets[i].size()) {
 				std::cerr << "Error: einstein_sum: The rank of the tensor does not match the index set." << std::endl;
-				return sparse_tensor<T, index_t, SPARSE_COO>();
+				return {};
 			}
 		}
 
-		// now is the valid case
-
-		// first case is zero
-		for (size_t i = 0; i < nt; i++) {
-			if (tensors[i]->nnz() == 0)
-				return sparse_tensor<T, index_t, SPARSE_COO>();
+		auto locations = detail::locate_axes(index_sets);
+		indices dims;
+		auto parent = perm_init(nt);
+		auto root = [&](size_t i) {
+			while (parent[i] != i) {
+				parent[i] = parent[parent[i]];
+				i = parent[i];
+			}
+			return i;
+		};
+		for (const auto& [label, loc] : locations) {
+			const auto [i, j] = loc.front();
+			if (loc.size() == 1)
+				dims.push_back(tensors[i]->dim(j));
+			else
+				for (auto [k, axis] : loc)
+					parent[root(k)] = root(i);
 		}
+		if (std::any_of(tensors.begin(), tensors.end(), [](auto* a) { return !a->nnz(); }))
+			return tensor(dims);
 
-		// Number slots in label order so free axes appear in ascending label order.
-		std::map<size_t, size_t> slot_of_label;
-		for (const auto& labels : index_sets)
-			for (auto label : labels)
-				slot_of_label.try_emplace(label);
-		size_t nlabels = 0;
-		for (auto& [label, slot] : slot_of_label)
-			slot = nlabels++;
+		std::vector<indices> groups(nt);
+		for (size_t i = 0; i < nt; i++)
+			groups[root(i)].push_back(i);
+		if (groups[root(0)].size() == nt)
+			return detail::component_sum(tensors, index_sets, std::move(locations), F, pool);
 
-		// the slot of every index of every tensor, the slots of a tensor in ascending order, and the
-		// positions of the slots inside a tensor: a label that occurs more than once in the same tensor
-		// is read at all of its positions, since only the diagonal of that tensor contributes
-		std::vector<std::vector<size_t>> entry_slot(nt), each_slot(nt), slot_start(nt), slot_pos(nt);
-		std::vector<size_t> occurrence(nlabels, 0), last_tensor(nlabels, 0), free_tensor(nlabels, 0), free_pos(nlabels, 0);
-		for (size_t i = 0; i < nt; i++) {
-			entry_slot[i].resize(index_sets[i].size());
-			for (size_t j = 0; j < index_sets[i].size(); j++) {
-				const size_t slot = slot_of_label[index_sets[i][j]];
-				entry_slot[i][j] = slot;
-				if (occurrence[slot] == 0) {
-					free_tensor[slot] = i;
-					free_pos[slot] = j;
-				}
-				occurrence[slot]++;
-				last_tensor[slot] = i;
+		// Evaluate closed components first, then follow the free labels.
+		// This avoids both large products with zero and unnecessary transposes.
+		std::vector<indices> outputs(nt);
+		for (const auto& [label, loc] : locations)
+			if (loc.size() == 1)
+				outputs[root(loc.front().first)].push_back(label);
+		indices components;
+		for (size_t i = 0; i < nt; i++)
+			if (!groups[i].empty())
+				components.push_back(i);
+		std::sort(components.begin(), components.end(), [&](size_t i, size_t j) { return outputs[i] < outputs[j]; });
+
+		T scale(1);
+		std::vector<tensor> parts;
+		std::vector<indices> axes;
+		for (size_t g : components) {
+			const auto& group = groups[g];
+			std::vector<tensor*> args;
+			std::vector<indices> labels;
+			for (size_t i : group) {
+				args.push_back(tensors[i]);
+				labels.push_back(index_sets[i]);
 			}
-			each_slot[i] = entry_slot[i];
-			std::sort(each_slot[i].begin(), each_slot[i].end());
-			each_slot[i].erase(std::unique(each_slot[i].begin(), each_slot[i].end()), each_slot[i].end());
-			slot_start[i].push_back(0);
-			for (auto slot : each_slot[i]) {
-				for (size_t j = 0; j < entry_slot[i].size(); j++) {
-					if (entry_slot[i][j] == slot)
-						slot_pos[i].push_back(j);
-				}
-				slot_start[i].push_back(slot_pos[i].size());
-			}
-		}
-
-		// an index is stored in a key shifted by the smallest value of its label plus one, so that a zero
-		// can mark a slot that is not part of the key; distinct values of a label stay distinct, and the
-		// range of the indices does not matter
-		std::vector<index_t> lower(nlabels, 0);
-		std::vector<bool> has_lower(nlabels, false);
-		for (size_t i = 0; i < nt; i++) {
-			for (size_t e = 0; e < tensors[i]->nnz(); e++) {
-				const index_t* ptr = tensors[i]->index(e);
-				for (size_t j = 0; j < entry_slot[i].size(); j++) {
-					const size_t slot = entry_slot[i][j];
-					if (!has_lower[slot]) {
-						has_lower[slot] = true;
-						lower[slot] = ptr[j];
-					}
-					else if (ptr[j] < lower[slot]) {
-						lower[slot] = ptr[j];
-					}
-				}
-			}
-		}
-
-		// the accumulator holds one entry per tuple of the labels that are open, and the value of an entry
-		// is the sum of the products of the tensors joined so far that agree on that tuple; the empty tuple
-		// with value one is the product of no tensor
-		std::vector<bool> open(nlabels, false);
-		accumulator_t acc;
-		acc.init(nlabels, 1);
-		std::vector<size_t> key(nlabels, 0);
-		acc.find_or_insert(key.data());
-		acc.vals[0] = 1;
-
-		int nthread = 1;
-		if (pool != nullptr)
-			nthread = static_cast<int>(pool->get_thread_count());
-
-		std::vector<std::vector<size_t>> entry_value(nthread, std::vector<size_t>(nlabels, 0));
-		std::vector<std::vector<size_t>> new_key(nthread, std::vector<size_t>(nlabels, 0));
-		std::vector<size_t> join_slot, new_slot, fuse_slot;
-
-		for (size_t i = 0; i < nt; i++) {
-			if (acc.count == 0)
-				break;
-
-			join_slot.clear();
-			new_slot.clear();
-			fuse_slot.clear();
-			// Repeated labels local to this tensor only need the diagonal check below.
-			for (auto slot : each_slot[i]) {
-				const bool summed = last_tensor[slot] == i && occurrence[slot] > 1;
-				if (open[slot]) {
-					join_slot.push_back(slot);
-					if (summed)
-						fuse_slot.push_back(slot);
-				}
-				else if (!summed) {
-					new_slot.push_back(slot);
-					open[slot] = true;
-				}
-			}
-
-			// an index of the accumulator over the tuple of the slots the tensor has in common with it:
-			// one lookup reaches the whole chain of the partial products that an entry of the tensor
-			// extends, and the entries that share a tuple are in the same chain
-			size_t sub_size = 1;
-			while (sub_size < 2 * acc.count)
-				sub_size *= 2;
-			std::vector<size_t> sub_head(sub_size, std::numeric_limits<size_t>::max()), sub_next(acc.count);
-			for (size_t a = 0; a < acc.count; a++) {
-				const size_t* akey = acc.keys.data() + a * nlabels;
-				size_t h = 0;
-				for (auto slot : join_slot)
-					h = accumulator_t::mix(h, akey[slot]);
-				const size_t b = h & (sub_size - 1);
-				sub_next[a] = sub_head[b];
-				sub_head[b] = a;
-			}
-
-			// one accumulator per thread, they are merged below
-			std::vector<accumulator_t> next(nthread);
-			const size_t nnz = tensors[i]->nnz();
-			const size_t cap = std::min<size_t>(acc.count * nnz, 1u << 12);
-			for (auto& a : next)
-				a.init(nlabels, cap / nthread + 1);
-
-			auto join_entry = [&](accumulator_t& out, std::vector<size_t>& value, std::vector<size_t>& newkey, const size_t e) {
-				const T val = tensors[i]->val(e);
-				if (val == 0)
-					return;
-				const index_t* ptr = tensors[i]->index(e);
-				// only the diagonal of a tensor with a repeated label contributes
-				for (size_t k = 0; k < each_slot[i].size(); k++) {
-					const size_t* pos = slot_pos[i].data() + slot_start[i][k];
-					const size_t np = slot_start[i][k + 1] - slot_start[i][k];
-					const index_t num = ptr[pos[0]];
-					for (size_t l = 1; l < np; l++) {
-						if (ptr[pos[l]] != num)
-							return;
-					}
-					value[each_slot[i][k]] = static_cast<size_t>(num - lower[each_slot[i][k]]) + 1;
-				}
-
-				size_t h = 0;
-				for (auto slot : join_slot)
-					h = accumulator_t::mix(h, value[slot]);
-				for (size_t a = sub_head[h & (sub_size - 1)]; a != std::numeric_limits<size_t>::max(); a = sub_next[a]) {
-					const size_t* akey = acc.keys.data() + a * nlabels;
-					bool is_match = true;
-					for (auto slot : join_slot) {
-						if (akey[slot] != value[slot]) {
-							is_match = false;
-							break;
-						}
-					}
-					if (!is_match)
-						continue;
-					const T prod = scalar_mul(acc.vals[a], val, F);
-					if (prod == 0)
-						continue;
-					std::copy(akey, akey + nlabels, newkey.begin());
-					for (auto slot : fuse_slot)
-						newkey[slot] = 0;
-					for (auto slot : new_slot)
-						newkey[slot] = value[slot];
-					const size_t pos = out.find_or_insert(newkey.data());
-					out.vals[pos] = scalar_add(out.vals[pos], prod, F);
-				}
-				};
-
-			if (pool != nullptr && nnz >= join_parallel_threshold) {
-				auto fill = [&](const size_t ss, const size_t ee) {
-					const size_t id = thread_id();
-					for (size_t e = ss; e < ee; e++)
-						join_entry(next[id], entry_value[id], new_key[id], e);
-					};
-				pool->detach_blocks(size_t(0), nnz, fill, static_cast<size_t>(nthread));
-				pool->wait();
-			}
+			auto local = detail::locate_axes(labels);
+			auto part = detail::component_sum(std::move(args), std::move(labels), std::move(local), F, pool);
+			if (!part.nnz())
+				return tensor(dims);
+			if (!part.rank())
+				scale = scalar_mul(scale, part.val(0), F);
 			else {
-				for (size_t e = 0; e < nnz; e++)
-					join_entry(next[0], entry_value[0], new_key[0], e);
-			}
-
-			for (size_t t = 1; t < next.size(); t++) {
-				for (size_t a = 0; a < next[t].count; a++) {
-					const size_t pos = next[0].find_or_insert(next[t].keys.data() + a * nlabels);
-					next[0].vals[pos] = scalar_add(next[0].vals[pos], next[t].vals[a], F);
-				}
-			}
-			acc = std::move(next[0]);
-		}
-
-		// every label that occurs more than once has been summed out, so the slots left in a key are the
-		// free indices of the result
-		std::vector<size_t> free_slot;
-		std::vector<size_t> dimsC;
-		for (size_t slot = 0; slot < nlabels; slot++) {
-			if (occurrence[slot] == 1) {
-				free_slot.push_back(slot);
-				dimsC.push_back(tensors[free_tensor[slot]]->dim(free_pos[slot]));
+				parts.push_back(std::move(part));
+				axes.push_back(std::move(outputs[g]));
 			}
 		}
-
-		sparse_tensor<T, index_t, SPARSE_COO> C(dimsC);
-
-		// the entries of the accumulator are in the order of its table, so they are sorted by their index,
-		// which is what the caller expects
-		std::vector<size_t> order(acc.count);
-		for (size_t a = 0; a < order.size(); a++)
-			order[a] = a;
-		std::sort(order.begin(), order.end(), [&](const size_t a, const size_t b) {
-			return std::lexicographical_compare(acc.keys.data() + a * nlabels, acc.keys.data() + (a + 1) * nlabels,
-				acc.keys.data() + b * nlabels, acc.keys.data() + (b + 1) * nlabels);
+		if (parts.empty()) {
+			tensor result(dims, 1);
+			result.push_back(std::vector<index_t>{}, scale);
+			return result;
+		}
+		if (scale != 1) {
+			auto& a = *std::min_element(parts.begin(), parts.end(), [](const auto& x, const auto& y) {
+				return x.nnz() < y.nnz();
 			});
-
-		std::vector<index_t> index(free_slot.size());
-		C.reserve(acc.count);
-		for (auto a : order) {
-			if (acc.vals[a] == 0)
-				continue;
-			const size_t* akey = acc.keys.data() + a * nlabels;
-			for (size_t j = 0; j < free_slot.size(); j++) {
-				index[j] = static_cast<index_t>(static_cast<size_t>(lower[free_slot[j]]) + akey[free_slot[j]] - 1);
-			}
-			C.push_back(index, acc.vals[a]);
+			for (size_t e = 0; e < a.nnz(); e++)
+				a.val(e) = scalar_mul(a.val(e), scale, F);
 		}
-
-		// the accumulator was sized for every product of the join, and the entries that cancelled to
-		// zero are skipped above, so the table is usually larger than the result
-		C.shrink_to_fit();
-		return C;
+		// For interleaved components reuse the ordered output placement
+		// of the general join instead of sorting the entire outer product.
+		for (size_t i = 1; i < axes.size(); i++) {
+			if (axes[i - 1].back() < axes[i].front())
+				continue;
+			std::vector<tensor*> args;
+			for (auto& part : parts)
+				args.push_back(&part);
+			return detail::join_sum(args, detail::locate_axes(axes), F, pool);
+		}
+		auto result = std::move(parts.front());
+		for (size_t i = 1; i < parts.size(); i++)
+			result = tensor_product(result, parts[i], F, pool);
+		return result;
 	}
 
 	// IO
