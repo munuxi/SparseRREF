@@ -1435,7 +1435,6 @@ namespace SparseRREF {
 			return a;
 		}
 
-	private:
 		// a free bucket is zero, which no entry can be: the index field of an entry is its index plus one
 		static constexpr uint64_t tag_mask = 0xFFFFFFFFull << 32;
 

@@ -961,13 +961,30 @@ namespace SparseRREF {
 			init(l, aoc);
 		}
 
-		// Copy constructor
+		// Copy the row pointers as stored. A cleared or moved-from tensor keeps two
+		// zero offsets even though dims[0] is zero, so COO can still read rowptr[1].
+		void copy_from(const sparse_tensor_struct& l, const size_t min_capacity = 0) {
+			const size_t old_rank = rank;
+			dims = l.dims;
+			rank = l.rank;
+			rowptr = l.rowptr;
+			const size_t nz = rowptr.back();
+			const size_t capacity = std::max(nz, min_capacity);
+			if (alloc < capacity)
+				reserve(capacity);
+			else if (alloc != 0 && rank != old_rank)
+				colptr = s_realloc<index_t>(colptr, alloc * (rank - 1));
+
+			// All capacity slots have live T objects, but only nnz entries hold data.
+			if (nz) {
+				if (rank > 1)
+					std::copy_n(l.colptr, nz * (rank - 1), colptr);
+				std::copy_n(l.valptr, nz, valptr);
+			}
+		}
+
 		sparse_tensor_struct(const sparse_tensor_struct& l) {
-			init(l.dims, l.alloc);
-			std::copy(l.rowptr.begin(), l.rowptr.end(), rowptr.begin());
-			std::copy(l.colptr, l.colptr + alloc * (rank - 1), colptr);
-			for (size_t i = 0; i < alloc; i++)
-				valptr[i] = l.valptr[i];
+			copy_from(l, l.alloc);
 		}
 
 		// Take over l's buffers (and its rowptr: no O(rank) copy on every move) and leave l empty
@@ -1062,28 +1079,10 @@ namespace SparseRREF {
 			return rowptr[dims[0]];
 		}
 
-		// Copy assignment
+		// Assignment reuses any spare capacity in the destination.
 		sparse_tensor_struct& operator=(const sparse_tensor_struct& l) {
-			if (this == &l)
-				return *this;
-			auto nz = l.nnz();
-			if (alloc == 0) {
-				init(l.dims, nz);
-				std::copy(l.rowptr.begin(), l.rowptr.end(), rowptr.begin());
-				std::copy(l.colptr, l.colptr + nz * (rank - 1), colptr);
-				std::copy(l.valptr, l.valptr + nz, valptr);
-				return *this;
-			}
-			const auto old_rank = rank;
-			dims = l.dims;
-			rank = l.rank;
-			rowptr = l.rowptr;
-			if (alloc < nz)
-				reserve(nz);
-			else if (rank != old_rank)
-				colptr = s_realloc<index_t>(colptr, alloc * (rank - 1));
-			std::copy(l.colptr, l.colptr + nz * (rank - 1), colptr);
-			std::copy(l.valptr, l.valptr + nz, valptr);
+			if (this != &l)
+				copy_from(l);
 			return *this;
 		}
 
@@ -1428,10 +1427,8 @@ namespace SparseRREF {
 		// counters (B.rowptr holds them first, so no count vector is allocated) and `fill` only writes and
 		// increments.
 		//
-		// With a pool the entries of every row are split into blocks, so that one very long row is still
-		// filled by several threads. A row has a single result row, so all its blocks share it and their
-		// counters fit in one flat vector, instead of a matrix with one vector (and one allocation) per
-		// row.
+		// Split the entire entry range, so short rows share tasks and long rows can
+		// span several tasks. Only the first row of a block can continue a previous row.
 		template <typename DestFn, typename KeepFn, typename FillFn>
 		void row_map(sparse_tensor_struct<T, index_t>& B, const size_t row_start, const size_t row_end,
 			DestFn&& dest, KeepFn&& keep, FillFn&& fill, thread_pool* pool) const {
@@ -1456,52 +1453,52 @@ namespace SparseRREF {
 				return;
 			}
 
-			const size_t nrow = row_end - row_start;
-			const size_t nthread = pool->get_thread_count();
-			// where the counters of every row's blocks start in the flat counter vector
-			std::vector<size_t> block_start(nrow + 1, 0);
-			for (size_t i = row_start; i < row_end; i++)
-				block_start[i - row_start + 1] = block_start[i - row_start] +
-					entry_blocks_t(rowptr[i], rowptr[i + 1], nthread).nblk;
-			std::vector<size_t> block_offset(block_start[nrow], 0);
-			// the counter of a block becomes the first index of that block in the result
-			for (size_t i = row_start; i < row_end; i++) {
-				const size_t base = block_start[i - row_start];
-				const entry_blocks_t blks(rowptr[i], rowptr[i + 1], nthread);
-				pool->detach_sequence(0, blks.nblk, [&](size_t blk) {
-					size_t n = 0;
-					for (size_t j = blks.start(blk); j < blks.end(blk); j++)
-						if (keep(i, j))
-							n++;
-					block_offset[base + blk] = n;
+			const entry_blocks_t blocks(rowptr[row_start], rowptr[row_end], pool->get_thread_count());
+			struct head_t { size_t row, offset; };
+			std::vector<head_t> heads(blocks.nblk);
+			for (size_t b = 0; b < blocks.nblk; b++)
+				heads[b].row = row_index(blocks.start(b));
+
+			auto visit_blocks = [&](auto&& visit) {
+				pool->detach_sequence(size_t(0), blocks.nblk, [&](size_t b) {
+					size_t first = blocks.start(b);
+					const size_t last = blocks.end(b);
+					for (size_t i = heads[b].row; first < last; i++) {
+						const size_t end = std::min(last, rowptr[i + 1]);
+						if (first < end)
+							visit(heads[b], i, first, end);
+						first = end;
+					}
 					});
 				pool->wait();
+				};
+
+			// Keep the first row's count local, so only one worker writes each rowptr slot.
+			visit_blocks([&](head_t& head, size_t i, size_t first, size_t end) {
+				size_t n = 0;
+				for (size_t j = first; j < end; j++)
+					if (keep(i, j))
+						n++;
+				if (i == head.row)
+					head.offset = n;
+				else
+					res_rowptr[dest(i) + 1] = n;
+				});
+			for (auto& head : heads) {
+				auto& count = res_rowptr[dest(head.row) + 1];
+				const size_t kept = head.offset;
+				head.offset = count;
+				count += kept;
 			}
-			for (size_t i = row_start; i < row_end; i++)
-				for (size_t blk = block_start[i - row_start]; blk < block_start[i - row_start + 1]; blk++)
-					res_rowptr[dest(i) + 1] += block_offset[blk];
 			rowptr_prefix_sum(res_rowptr, n_out);
 			B.reserve(res_rowptr[n_out]);
-			for (size_t i = row_start; i < row_end; i++) {
-				const size_t base = block_start[i - row_start];
-				size_t off = res_rowptr[dest(i)];
-				for (size_t blk = base; blk < block_start[i - row_start + 1]; blk++) {
-					const size_t n = block_offset[blk];
-					block_offset[blk] = off;
-					off += n;
-				}
-			}
-			for (size_t i = row_start; i < row_end; i++) {
-				const size_t base = block_start[i - row_start];
-				const entry_blocks_t blks(rowptr[i], rowptr[i + 1], nthread);
-				pool->detach_sequence(0, blks.nblk, [&](size_t blk) {
-					size_t res = block_offset[base + blk];
-					for (size_t j = blks.start(blk); j < blks.end(blk); j++)
-						if (keep(i, j))
-							fill(B, i, j, res);
-					});
-				pool->wait();
-			}
+
+			visit_blocks([&](const head_t& head, size_t i, size_t first, size_t end) {
+				size_t res = res_rowptr[dest(i)] + (i == head.row ? head.offset : 0);
+				for (size_t j = first; j < end; j++)
+					if (keep(i, j))
+						fill(B, i, j, res);
+				});
 		}
 
 		// A run of a row map: the `nnz` kept entries of a row that start at the visited entry `k` and
@@ -1713,21 +1710,7 @@ namespace SparseRREF {
 			for (size_t i = 0; i < rank - 1; i++)
 				res_dims[i] = dims[i + 1];
 			sparse_tensor_struct<T, index_t> B(res_dims);
-			// the result rows are the remaining indices of the row, so the entries have to be visited in
-			// increasing order of that index: a perm sorted by the whole index gives it when the row is not
-			// sorted already
-			const size_t res_nnz = row_nnz(index);
-			std::vector<size_t> perm;
-			const std::vector<size_t>* order = nullptr;
-			if (!check_sorted()) {
-				perm = perm_init(res_nnz);
-				parallel_sort(perm.begin(), perm.end(), [&](size_t a, size_t b) {
-					auto ptra = colptr + (rowptr[index] + a) * (rank - 1);
-					auto ptrb = colptr + (rowptr[index] + b) * (rank - 1);
-					return lexico_compare(ptra, ptrb, rank - 1) < 0;
-					}, pool);
-				order = &perm;
-			}
+			const auto perm = row_order(index, pool);
 			auto dest = [&](size_t, size_t j) { return static_cast<size_t>(colptr[j * (rank - 1)]); };
 			auto keep = [](size_t, size_t) { return true; };
 			auto fill = [&](sparse_tensor_struct<T, index_t>& R, size_t, size_t j, size_t& res) {
@@ -1736,7 +1719,7 @@ namespace SparseRREF {
 				R.valptr[res] = valptr[j];
 				res++;
 				};
-			row_map_run(B, index, order, dest, keep, fill, pool);
+			row_map_run(B, index, perm.empty() ? nullptr : &perm, dest, keep, fill, pool);
 			return B;
 		}
 
@@ -1895,7 +1878,6 @@ namespace SparseRREF {
 			// rowspec index, only used when is_span[0] == 0
 			const size_t rowspec_idx = (is_span[0] == 0) ? std::get<index_t>(partspec[0]) : row_span.first;
 
-			const bool sorted = check_sorted();
 			sparse_tensor_struct<T, index_t> B(res_dims);
 
 			// the result row of an entry: the rowspec fixes it when it is a span, and the first copied
@@ -1913,72 +1895,73 @@ namespace SparseRREF {
 				res++;
 				};
 
-			// `Sorted` is false only when the rowspec is an index and the tensor is not sorted: then the
-			// entries of the one row we read have to be permuted into result row order first
-			auto part_impl = [&]<bool RowspecIsSpan, bool Sorted>() {
-				if constexpr (RowspecIsSpan) {
-					row_map(B, row_span.first, row_span.second, dest_span, keep, fill, pool);
-				}
-				else {
-					std::vector<size_t> perm;
-					const std::vector<size_t>* order = nullptr;
-					if constexpr (!Sorted) {
-						perm = perm_init(rowptr[rowspec_idx + 1] - rowptr[rowspec_idx]);
-						parallel_sort(perm.begin(), perm.end(), [&](size_t a, size_t b) {
-							auto ptra = colptr + (rowptr[rowspec_idx] + a) * (rank - 1);
-							auto ptrb = colptr + (rowptr[rowspec_idx] + b) * (rank - 1);
-							return lexico_compare(ptra, ptrb, rank - 1) < 0;
-							}, pool);
-						order = &perm;
-					}
-					row_map_run(B, rowspec_idx, order, dest_index, keep, fill, pool);
-				}
-				};
-			if (is_span[0] != 0) {
-				if (sorted)
-					part_impl.template operator()<true, true>();
-				else
-					part_impl.template operator()<true, false>();
+			if (is_span[0] != 0)
+				row_map(B, row_span.first, row_span.second, dest_span, keep, fill, pool);
+			else {
+				const auto perm = row_order(rowspec_idx, pool);
+				row_map_run(B, rowspec_idx, perm.empty() ? nullptr : &perm, dest_index, keep, fill, pool);
 			}
-			else if (sorted)
-				part_impl.template operator()<false, true>();
-			else
-				part_impl.template operator()<false, false>();
 			return B;
 		}
 
 		sparse_tensor_struct<T, index_t> transpose(const std::vector<size_t>& perm, thread_pool* pool = nullptr, const bool sort_ind = true) const {
-			std::vector<size_t> l(rank);
+			if (rank == 1)
+				return *this;
 			std::vector<size_t> lperm(rank);
-			std::vector<index_t> old_coord(rank);
-			std::vector<index_t> new_coord(rank);
 			for (size_t i = 0; i < rank; i++)
 				lperm[i] = dims[perm[i]];
 			sparse_tensor_struct<T, index_t> B(lperm, nnz());
+
+			const size_t width = rank - 1;
+			const size_t axis = perm[0];
+			if (axis == 0)
+				B.rowptr = rowptr;
+			else {
+				// Each row's end offset starts as a write cursor at the beginning
+				// of the row and reaches its final value as entries are scattered.
+				for (size_t j = 0; j < nnz(); j++)
+					B.rowptr[static_cast<size_t>(colptr[j * width + axis - 1]) + 1]++;
+				auto first = B.rowptr.begin() + 1;
+				std::exclusive_scan(first, B.rowptr.end(), first, size_t(0));
+			}
 			for (size_t i = 0; i < dims[0]; i++) {
 				for (size_t j = rowptr[i]; j < rowptr[i + 1]; j++) {
-					old_coord[0] = i;
-					auto tmpptr = colptr + j * (rank - 1);
+					const auto src = colptr + j * width;
+					const size_t pos = axis == 0 ? j : B.rowptr[static_cast<size_t>(src[axis - 1]) + 1]++;
+					auto dst = B.colptr + pos * width;
 					for (size_t k = 1; k < rank; k++)
-						old_coord[k] = tmpptr[k - 1];
-					for (size_t k = 0; k < rank; k++)
-						new_coord[k] = old_coord[perm[k]];
-					B.push_back(new_coord, valptr[j]);
+						dst[k - 1] = perm[k] == 0 ? static_cast<index_t>(i) : src[perm[k] - 1];
+					B.valptr[pos] = valptr[j];
 				}
 			}
-			if (sort_ind)
+			if (sort_ind && !B.check_sorted())
 				B.sort_indices(pool);
 			return B;
 		}
 
-		// the entries of every row have to be non-decreasing. Comparing adjacent entries directly
-		// avoids the perm vector and the parallel adjacent_find that the previous version paid for
-		// every row
+		bool row_sorted(const size_t i) const {
+			for (size_t j = rowptr[i] + 1; j < rowptr[i + 1]; j++)
+				if (lexico_compare(colptr + (j - 1) * (rank - 1), colptr + j * (rank - 1), rank - 1) > 0)
+					return false;
+			return true;
+		}
+
+		// Only a fixed first index needs its row ordered for row_map_run.
+		std::vector<size_t> row_order(const size_t i, thread_pool* pool) const {
+			if (row_sorted(i))
+				return {};
+			auto perm = perm_init(row_nnz(i));
+			const auto first = colptr + rowptr[i] * (rank - 1);
+			parallel_sort(perm.begin(), perm.end(), [&](size_t a, size_t b) {
+				return lexico_compare(first + a * (rank - 1), first + b * (rank - 1), rank - 1) < 0;
+				}, pool);
+			return perm;
+		}
+
 		bool check_sorted() const {
 			for (size_t i = 0; i < dims[0]; i++)
-				for (size_t j = rowptr[i] + 1; j < rowptr[i + 1]; j++)
-					if (lexico_compare(colptr + (j - 1) * (rank - 1), colptr + j * (rank - 1), rank - 1) > 0)
-						return false;
+				if (!row_sorted(i))
+					return false;
 			return true;
 		}
 
@@ -2172,12 +2155,10 @@ namespace SparseRREF {
 				reserve(nnz);
 			else if (old_rank != l.rank() && alloc() != 0)
 				data.colptr = s_realloc<index_t>(data.colptr, alloc() * (l.rank() - 1));
-			std::copy(l.data.valptr, l.data.valptr + nnz, data.valptr);
-			// then recompute the rowptr and colptr
-			// first compute nnz for each row
 			data.rowptr.assign(data.dims[0] + 1, 0);
-			bool l_sorted = l.check_sorted();
+			const bool l_sorted = l.check_sorted();
 			if (l_sorted || pool == nullptr) {
+				std::copy_n(l.data.valptr, nnz, data.valptr);
 				for (size_t i = 0; i < nnz; i++) {
 					auto oldptr = l.data.colptr + i * newrank;
 					auto nowptr = data.colptr + i * (newrank - 1);
@@ -2202,10 +2183,10 @@ namespace SparseRREF {
 					auto nthread = pool->get_thread_count();
 					std::vector<std::vector<size_t>> row_block_nnz(data.dims[0] + 1, std::vector<size_t>(nthread, 0));
 					pool->detach_blocks(0, nnz, [&](size_t ss, size_t ee) {
+						const auto id = SparseRREF::thread_id();
 						for (size_t j = ss; j < ee; j++) {
 							auto oldptr = l.data.colptr + perm[j] * newrank;
 							auto newptr = data.colptr + j * (newrank - 1);
-							auto id = SparseRREF::thread_id();
 							row_block_nnz[oldptr[0]][id]++;
 							std::copy(oldptr + 1, oldptr + newrank, newptr);
 							data.valptr[j] = l.data.valptr[perm[j]];
@@ -2253,8 +2234,7 @@ namespace SparseRREF {
 			rowptr_prefix_sum(rowptr, data.dims[0]);
 			data.rowptr = std::move(rowptr);
 			data.rank = newrank;
-			// colptr only holds nnz * (rank - 1) indices now, so alloc must not claim more than that:
-			// a later copy reads exactly alloc * (rank - 1) of them
+			// Keep the coordinate buffer large enough for the advertised capacity.
 			if (data.alloc == nnz && nnz != 0)
 				data.colptr = s_realloc<index_t>(data.colptr, nnz * (data.rank - 1));
 			else
@@ -2535,10 +2515,7 @@ namespace SparseRREF {
 				for (size_t j = 0; j < nr; j++)
 					init_ptr[i * nr + j] = newindex[j];
 			}
-			// colptr must stay able to hold alloc * (rank - 1) = nr * alloc entries, because the
-			// copy constructor reads exactly that many; sizing the buffer by nnz and then shrinking
-			// alloc to nnz (with reserve) throws the spare capacity away and makes the next
-			// push_back reallocate and grow again
+			// Keep room for the spare entries so push_back can still use the full capacity.
 			if (data.alloc != 0)
 				data.colptr = s_realloc(data.colptr, nr * data.alloc);
 
@@ -2813,7 +2790,6 @@ namespace SparseRREF {
 						: lexico_compare(index(a), index(b), *order) < 0;
 					};
 				parallel_sort(perm.begin(), perm.end(), less, pool);
-				return perm;
 				};
 
 			if (countable) {
@@ -2833,8 +2809,10 @@ namespace SparseRREF {
 
 					for (size_t i = 0; i < nz; i++) {
 						const auto value = label[i];
-						if (value < 0 || static_cast<size_t>(value) >= d)
-							return by_comparison();
+						if (value < 0 || static_cast<size_t>(value) >= d) {
+							by_comparison();
+							return perm;
+						}
 						count[value]++;
 					}
 
@@ -2851,7 +2829,8 @@ namespace SparseRREF {
 				return perm;
 			}
 
-			return by_comparison();
+			by_comparison();
+			return perm;
 		}
 
 		std::vector<size_t> gen_perm(thread_pool* pool = nullptr) const { return gen_perm_by(nullptr, pool); }

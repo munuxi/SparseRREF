@@ -1,0 +1,132 @@
+// Build with C++20 and the same FLINT flags as main.cpp, adding -I.
+#include "sparse_tensor.h"
+#include <cstdlib>
+
+using namespace SparseRREF;
+using COO = sparse_tensor<rat_t, int, SPARSE_COO>;
+using CSR = sparse_tensor<rat_t, int, SPARSE_CSR>;
+using Span = std::pair<int, int>;
+
+static void check(bool ok) {
+    if (!ok) std::exit(EXIT_FAILURE);
+}
+
+template <typename Tensor>
+static void same(const Tensor& a, const Tensor& b) {
+    check(a.dims() == b.dims() && a.data.rowptr == b.data.rowptr && a.nnz() == b.nnz());
+    for (size_t k = 0; k < a.nnz(); ++k)
+        check(a.index_vector(k) == b.index_vector(k) && a.val(k) == b.val(k));
+}
+
+template <typename Tensor>
+static void check_empty_copy(const Tensor& src) {
+    Tensor copy(src), assigned;
+    assigned = src;
+    check(copy.nnz() == 0 && assigned.nnz() == 0);
+    same(src, copy);
+    same(src, assigned);
+}
+
+static void check_copies() {
+    const rat_t large("123456789012345678901234567890123456789/17");
+    COO a({2, 3, 4}, 12);
+    a.push_back({0, 0, 0}, large);
+    a.push_back({1, 1, 2}, large);
+    a.pop_back();
+    COO b(a);
+    same(a, b);
+    check(b.alloc() == a.alloc() && b.data.valptr[1] == 0);
+    a.val(0) = 7;
+    check(b.val(0) == large);
+
+    COO c({3, 2}, 16);
+    c = b;
+    same(b, c);
+    check(c.alloc() == 16);
+    for (int i = 1; i < 16; ++i) c.push_back({i / 12, i / 4 % 3, i % 4}, large);
+    b.push_back({1, 1, 2}, large);
+    check(b.alloc() == 12 && b.nnz() == 2 && b.val(1) == large);
+    COO moved(std::move(c));
+    check_empty_copy(c);
+    b.clear();
+    check_empty_copy(b);
+    a = b;
+    check(a.nnz() == 0);
+    a = moved;
+    same(a, moved);
+
+    // A cleared COO can be reused as a scalar. Its only value has no coordinates.
+    b.resize(1);
+    b.val(0) = large;
+    COO scalar(b), assigned;
+    assigned = b;
+    same(b, scalar);
+    same(b, assigned);
+    same(b, b.transpose({}));
+
+    CSR csr(moved);
+    csr.reserve(32);
+    CSR copy(csr);
+    same(csr, copy);
+    check(copy.alloc() == 32);
+    CSR moved_csr(std::move(copy));
+    check_empty_copy(copy);
+    same(csr, moved_csr);
+    csr.clear();
+    check_empty_copy(csr);
+    check_empty_copy(CSR({0, 3}, 0));
+}
+
+static void check_layout(thread_pool& pool) {
+    CSR a({5, 4, 7});
+    a.push_back({0, 2, 5}, 1);
+    a.push_back({0, 0, 1}, 2);
+    a.push_back({0, 2, 2}, 3);
+    a.push_back({3, 2, 0}, 4);
+    a.push_back({3, 0, 6}, 5);
+    const auto raw = a.transpose({1, 2, 0}, &pool, false);
+    check(raw.dims() == std::vector<size_t>{4, 7, 5});
+    check(raw.rowptr() == std::vector<size_t>{0, 2, 2, 5, 5});
+    const int order[] = {2, 5, 1, 3, 4};
+    for (size_t k = 0; k < raw.nnz(); ++k) {
+        const auto src = a.index_vector(order[k] - 1);
+        check(raw.index_vector(k) == std::vector<int>{src[1], src[2], src[0]});
+        check(raw.val(k) == order[k]);
+    }
+    auto sorted = a.transpose({1, 2, 0}, &pool);
+    check(sorted.check_sorted());
+    same(a, a.transpose({0, 2, 1}, nullptr, false).transpose({0, 2, 1}, &pool, false));
+
+    const COO input(a);
+    const CSR serial(input), parallel(input, &pool);
+    same(serial, parallel);
+    check(parallel.check_sorted());
+    same(serial, sorted.transpose({2, 0, 1}, &pool));
+    same(a.extract(0, 0, &pool), serial.extract(0, 0));
+    same(a.part({0, Span{0, 4}, Span{0, 7}}, &pool), serial.extract(0, 0));
+
+    // One long row crosses several block boundaries, with empty rows on both sides.
+    CSR x({9, 50, 2});
+    x.push_back({1, 0, 0}, 1);
+    for (int j = 0; j < 47; j++) x.push_back({4, j, j % 2}, j + 1);
+    x.push_back({7, 0, 1}, 2);
+    same(x.take(1, {4, 36}), x.take(1, {4, 36}, &pool));
+    same(x.extract(2, 1), x.extract(2, 1, &pool));
+    same(x.part({Span{2, 8}, Span{0, 50}, 0}), x.part({Span{2, 8}, Span{0, 50}, 0}, &pool));
+    same(x.part({Span{2, 4}, Span{0, 50}, 0}), x.part({Span{2, 4}, Span{0, 50}, 0}, &pool));
+    same(x.take(1, {48, 50}), x.take(1, {48, 50}, &pool));
+
+    COO wide({counting_max_buckets + 1, 2});
+    wide.push_back({2, 0}, 1);
+    wide.push_back({1, 1}, 2);
+    check(wide.gen_perm(&pool) == std::vector<size_t>{1, 0});
+    wide.change_dims({2, 2});
+    check(wide.gen_perm(&pool) == std::vector<size_t>{1, 0});
+}
+
+int main() {
+    Flint::set_memory_functions();
+    thread_pool pool(4);
+    check_copies();
+    check_layout(pool);
+}

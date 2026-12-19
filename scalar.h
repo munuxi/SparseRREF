@@ -527,7 +527,6 @@ namespace Flint {
 		// Preserve the full denominator even when peak and den share factors.
 		void merge(const rational_height& other) { include(other.peak.data(), other.den.data()); }
 
-	private:
 		// Borrow the numerator and denominator so large entries are never copied.
 		void include_scaled(const fmpz* value) {
 			if (fmpz_cmpabs(value, peak.data()) > 0)
