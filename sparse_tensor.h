@@ -720,22 +720,9 @@ namespace SparseRREF {
 			return work;
 			};
 
-		// what the row loop below writes to: the result itself, or, in the parallel path, a first pass
-		// that only counts positions, since a block has to know where its slice starts to write into it
-		struct count_sink {
-			// counts merged positions: no value is computed and no tuple copied for this sink
-			size_t n = 0;
-			void push_back(const index_v&, const T&) { n++; }
-			};
-		struct slice_sink {
-			sparse_tensor<T, index_t, SPARSE_COO>* target = nullptr;
-			size_t pos = 0;
-			void push_back(const index_v& l, const T& val) {
-				s_copy(target->data.colptr + pos * target->rank(), l.data(), target->rank());
-				target->data.valptr[pos] = val;
-				pos++;
-				};
-			};
+		// The parallel passes count candidates, then write into disjoint slices of C.
+		struct count_sink { size_t n = 0; };
+		struct slice_sink { size_t pos; };
 
 		// Only rows reaching at least three runs use an accumulator. Keep the heap for
 		// very wide or sparsely occupied key spaces.
@@ -776,10 +763,10 @@ namespace SparseRREF {
 		if (width)
 			touched.assign(workers, nonzero_cols(width));
 
-		auto method = [&]<typename Sink>(Sink& C, size_t ss, size_t ee, size_t worker = 0) {
-			// the pass that only counts positions is the one that counts into count_sink
+		auto method = [&]<typename Sink>(Sink& sink, size_t ss, size_t ee, size_t worker = 0) {
 			constexpr bool structural = std::is_same_v<Sink, count_sink>;
-			index_v indexC(dimsC.size());
+			constexpr bool slice = std::is_same_v<Sink, slice_sink>;
+			index_v indexC(slice ? left_size_A : dimsC.size());
 
 			// the row that is being built: the runs of B it reaches, the entry of A that reaches each of
 			// them, the entry of B each run is read at, and the heap that merges them; reused per row
@@ -787,21 +774,27 @@ namespace SparseRREF {
 			std::vector<std::pair<size_t, size_t>> heap;
 			std::vector<T> run_val;
 
-			// the value the counting sink never reads
-			[[maybe_unused]] const T dummy = 0;
-
-			// hand the entry at free_part to the sink: the structural pass counts it, the pass that fills
-			// the result computes its value and writes it when it does not cancel
 			auto emit = [&](const index_p free_part, auto&& value) {
 				if constexpr (structural) {
-					C.push_back(indexC, dummy);
+					sink.n++;
 				}
 				else {
-					const T& entry = value(); // a reference, so a computed temporary is not copied
-					if (entry != 0) {
+					const T& entry = value();
+					if (entry == 0)
+						return;
+					if constexpr (slice) {
+						// Write both free tuples directly into the preallocated result.
+						auto dst = C.index(sink.pos);
+						for (size_t i = 0; i < left_size_A; i++)
+							dst[i] = indexC[i];
+						for (size_t i = 0; i < left_size_B; i++)
+							dst[left_size_A + i] = free_part[i];
+						C.val(sink.pos++) = entry;
+					}
+					else {
 						if (left_size_B != 0)
 							s_copy(indexC.data() + left_size_A, free_part, left_size_B);
-						C.push_back(indexC, entry);
+						sink.push_back(indexC, entry);
 					}
 				}
 				};
@@ -889,7 +882,7 @@ namespace SparseRREF {
 							if constexpr (structural) {
 								// Count each slot once without clearing the marks between rows.
 								auto& mark = seen[offset + x];
-								C.n += mark != k + 1;
+								sink.n += mark != k + 1;
 								mark = k + 1;
 							}
 							else {
@@ -1034,7 +1027,7 @@ namespace SparseRREF {
 			C.resize(start_pos[nblocks]);
 			std::vector<size_t> written(nblocks, 0);
 			pool->detach_sequence(0, nblocks, [&](const size_t i) {
-				slice_sink sink{ &C, start_pos[i] };
+				slice_sink sink{ start_pos[i] };
 				method(sink, ranges[i].first, ranges[i].second, thread_id());
 				written[i] = sink.pos - start_pos[i];
 				});
