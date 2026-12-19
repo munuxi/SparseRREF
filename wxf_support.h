@@ -14,7 +14,7 @@
 #include <type_traits>
 
 #include "wxf_parser.h"
-#include "sparse_type.h"
+#include "sparse_tensor_type.h"
 
 namespace SparseRREF {
 	// sparse_tensor_read_wxf is the single implementation of the SparseArray layout; a matrix is a

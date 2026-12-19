@@ -10,7 +10,7 @@
 #ifndef SPARSE_TENSOR_H
 #define SPARSE_TENSOR_H
 
-#include "sparse_type.h"
+#include "sparse_tensor_type.h"
 #include <cstdint>
 #include <cstring>
 #include <limits>

@@ -1,5 +1,5 @@
 // Build with C++20 and the same FLINT flags as main.cpp, adding -I.
-#include "sparse_tensor.h"
+#include "sparse_tensor_type.h"
 #include <cstdlib>
 
 using namespace SparseRREF;
