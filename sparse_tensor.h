@@ -11,6 +11,7 @@
 #define SPARSE_TENSOR_H
 
 #include "sparse_tensor_type.h"
+#include <bit>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -27,26 +28,23 @@ namespace SparseRREF {
 		std::vector<size_t> dimsC = A.dims();
 		dimsC.insert(dimsC.end(), dimsB.begin(), dimsB.end());
 
-		sparse_tensor<T, index_t, SPARSE_COO> C(dimsC);
-
-		if (A.nnz() == 0 || B.nnz() == 0) {
-			return C;
-		}
-
 		const size_t rankA = A.rank();
 		const size_t rankB = B.rank();
 		const size_t nnzA = A.nnz();
 		const size_t nnzB = B.nnz();
+		if (nnzA == 0 || nnzB == 0)
+			return sparse_tensor<T, index_t, SPARSE_COO>(dimsC);
 
 		// every pair of entries gives one entry of the result, and the number of pairs can leave the
 		// range of size_t: the capacity below would then be smaller than what the fill writes
 		if (nnzA > std::numeric_limits<size_t>::max() / nnzB) {
 			report_error("tensor_product: the result would hold more entries than size_t can count");
-			return C;
+			return sparse_tensor<T, index_t, SPARSE_COO>(dimsC);
 		}
 
 		const size_t total = nnzA * nnzB;
-		C.reserve(total);
+		sparse_tensor<T, index_t, SPARSE_COO> C(dimsC, 0);
+		C.data.reserve(total, /*for_overwrite=*/true);
 		C.resize(total);
 
 		// an already ordered tensor needs no permutation at all, and that is the usual case: the check
@@ -94,6 +92,32 @@ namespace SparseRREF {
 		return C;
 	}
 
+	// For sorted inputs with identical coordinates, C can be A itself.
+	// Compact as we go so that cancellations never overwrite unread entries.
+	template <typename index_t, typename T>
+	bool tensor_add_same_indices(const sparse_tensor<T, index_t, SPARSE_COO>& A,
+		const sparse_tensor<T, index_t, SPARSE_COO>& B,
+		sparse_tensor<T, index_t, SPARSE_COO>& C, const field_t& F) {
+		const size_t n = A.nnz(), rank = A.rank();
+		if (n != B.nnz())
+			return false;
+		if (&A != &B && rank && n && !std::equal(A.index(0), A.index(n), B.index(0)))
+			return false;
+
+		C.resize(n);
+		size_t out = 0;
+		for (size_t k = 0; k < n; ++k) {
+			auto value = scalar_add(A.val(k), B.val(k), F);
+			if (value == 0)
+				continue;
+			if (rank)
+				s_copy(C.index(out), A.index(k), rank);
+			C.val(out++) = std::move(value);
+		}
+		C.resize(out);
+		return true;
+	}
+
 	// returned tensor is sorted
 	template <typename index_t, typename T>
 	sparse_tensor<T, index_t, SPARSE_COO> tensor_add(
@@ -127,11 +151,17 @@ namespace SparseRREF {
 		if (B.nnz() == 0)
 			return A;
 
-		sparse_tensor<T, index_t, SPARSE_COO> C(A.dims(), A.nnz() + B.nnz());
+		sparse_tensor<T, index_t, SPARSE_COO> C(A.dims(), 0);
+		const bool idA = A.is_ordered_by();
+		if (idA && tensor_add_same_indices(A, B, C, F)) {
+			C.shrink_to_fit();
+			return C;
+		}
+		C.reserve(A.nnz() + B.nnz());
 
 		// an already ordered tensor needs no permutation at all: the check is one cheap pass over the
 		// indices, and when it succeeds the permutation (one size_t per entry) is never built
-		const bool idA = A.is_ordered_by(), idB = B.is_ordered_by();
+		const bool idB = B.is_ordered_by();
 		auto Aperm = idA ? std::vector<size_t>() : A.gen_perm();
 		auto Bperm = idB ? std::vector<size_t>() : B.gen_perm();
 		auto Aperm_at = [&](const size_t k) -> size_t { return idA ? k : Aperm[k]; };
@@ -139,7 +169,6 @@ namespace SparseRREF {
 
 		// double pointer
 		size_t i = 0, j = 0;
-		// C.zero();
 		while (i < A.nnz() && j < B.nnz()) {
 			auto posA = Aperm_at(i);
 			auto posB = Bperm_at(j);
@@ -208,8 +237,8 @@ namespace SparseRREF {
 			}
 		}
 
-		if (!(A.check_sorted() && B.check_sorted())) {
-			std::cerr << "Error: tensor_sum_replace: tensor_sum_replace: Both tensors must be sorted." << std::endl;
+		if (!A.check_sorted() || (&A != &B && !B.check_sorted())) {
+			std::cerr << "Error: tensor_sum_replace: Both tensors must be sorted." << std::endl;
 			return;
 		}
 
@@ -221,12 +250,8 @@ namespace SparseRREF {
 		if (B.nnz() == 0)
 			return;
 
-		if (&A == &B) {
-			for (size_t i = 0; i < A.nnz(); i++) {
-				A.val(i) = scalar_add(A.val(i), A.val(i), F);
-			}
+		if (tensor_add_same_indices(A, B, A, F))
 			return;
-		}
 
 		// double pointer, from the end to the beginning
 		size_t ptr1 = A.nnz(), ptr2 = B.nnz();
@@ -354,15 +379,11 @@ namespace SparseRREF {
 		auto left_size_A = A.rank() - i1i2_size;
 		auto left_size_B = B.rank() - i1i2_size;
 
-		// the contract and free tuples of every entry, in the order of the permutations, so that the
-		// loops below compare neighbouring entries without following an index permutation. A tuple is
-		// packed into a mixed radix number when its dimensions allow it, so that it compares with one
-		// comparison and the keys of the runs sit in one flat array; a tuple that does not fit keeps its
-		// cache and is compared position by position
-		// what a slot of the direct lookup table holds while no run of B starts at that tuple
+		// Pack contract tuples and B's free tuples into mixed-radix keys when they fit.
+		// A's free tuples are only needed to find row boundaries.
 		constexpr uint32_t no_run = std::numeric_limits<uint32_t>::max();
-		std::vector<size_t> cstride(i1i2_size, 1), stride_leftA(left_size_A, 1), stride_leftB(left_size_B, 1);
-		bool keyed_contract = i1i2_size > 0, keyed_leftA = left_size_A > 0, keyed_leftB = left_size_B > 0;
+		std::vector<size_t> cstride(i1i2_size, 1), stride_leftB(left_size_B, 1);
+		bool keyed_contract = true, keyed_leftB = left_size_B > 0;
 		for (size_t l = i1i2_size; l-- > 1;) {
 			const size_t dim = dimsA[i1[l]];
 			if (dim == 0 || cstride[l] > std::numeric_limits<size_t>::max() / dim) {
@@ -370,14 +391,6 @@ namespace SparseRREF {
 				break;
 			}
 			cstride[l - 1] = cstride[l] * dim;
-		}
-		for (size_t l = left_size_A; l-- > 1;) {
-			const size_t dim = dimsA[index_perm_A[l]];
-			if (dim == 0 || stride_leftA[l] > std::numeric_limits<size_t>::max() / dim) {
-				keyed_leftA = false;
-				break;
-			}
-			stride_leftA[l - 1] = stride_leftA[l] * dim;
 		}
 		for (size_t l = left_size_B; l-- > 1;) {
 			const size_t dim = dimsB[index_perm_B[i1i2_size + l]];
@@ -394,34 +407,37 @@ namespace SparseRREF {
 		constexpr size_t size_max = std::numeric_limits<size_t>::max();
 		if (keyed_contract && (dimsA[i1[0]] == 0 || cstride[0] > size_max / dimsA[i1[0]]))
 			keyed_contract = false;
-		if (keyed_leftA && left_size_A >= 2
-			&& (dimsA[index_perm_A[0]] == 0 || stride_leftA[0] > size_max / dimsA[index_perm_A[0]]))
-			keyed_leftA = false;
 		if (keyed_leftB && left_size_B >= 2
 			&& (dimsB[index_perm_B[i1i2_size]] == 0 || stride_leftB[0] > size_max / dimsB[index_perm_B[i1i2_size]]))
 			keyed_leftB = false;
 
 		std::vector<index_t> index_A_cache, index_B_cache;
 		std::vector<index_t> index_leftB_cache(left_size_B * B.nnz());
-		std::vector<size_t> key_contract_A, key_contract_B, key_leftA, key_leftB;
+		std::vector<size_t> key_contract_A, key_contract_B, key_leftB;
 		if (keyed_contract) {
 			key_contract_A.resize(A.nnz());
 			key_contract_B.resize(B.nnz());
 		}
-		// the key of a free part that is a single index is that index, which is already in hand, so
-		// those key arrays are not built and key_leftA_at / key_leftB_at read the index where it is
-		const bool single_leftA = left_size_A == 1;
+		// A single free index of B is already its own key.
 		const bool single_leftB = left_size_B == 1;
-		if (keyed_leftA && !single_leftA)
-			key_leftA.resize(A.nnz());
 		if (keyed_leftB && !single_leftB)
 			key_leftB.resize(B.nnz());
 
 		// Negative labels do not order like packed keys. B's free labels must also fit their
 		// dimensions, since the dense accumulator uses the packed key as an array index.
 		std::atomic<bool> invalid_key{ false };
-		for (size_t k = 0; k < A.nnz() && (keyed_contract || keyed_leftA); k++) {
+		std::vector<size_t> rowptrA{ 0 };
+		auto row_start = A.index(permA_at(0));
+		for (size_t k = 0; k < A.nnz(); k++) {
 			auto ptr = A.index(permA_at(k));
+			for (size_t l = 0; l < left_size_A; l++) {
+				const auto axis = index_perm_A[l];
+				if (ptr[axis] != row_start[axis]) {
+					rowptrA.push_back(k);
+					row_start = ptr;
+					break;
+				}
+			}
 			if (keyed_contract) {
 				size_t key = 0;
 				for (size_t l = 0; l < i1i2_size; l++) {
@@ -432,24 +448,8 @@ namespace SparseRREF {
 				}
 				key_contract_A[k] = key;
 			}
-			if (keyed_leftA) {
-				if (single_leftA) {
-					// a single free index is its own key, so only its sign is left to report
-					if (ptr[index_perm_A[0]] < 0)
-						invalid_key.store(true, std::memory_order_relaxed);
-				}
-				else {
-					size_t key = 0;
-					for (size_t l = 0; l < left_size_A; l++) {
-						const auto value = ptr[index_perm_A[l]];
-						if (value < 0)
-							invalid_key.store(true, std::memory_order_relaxed);
-						key += static_cast<size_t>(value) * stride_leftA[l];
-					}
-					key_leftA[k] = key;
-				}
-			}
 		}
+		rowptrA.push_back(A.nnz());
 
 		// the same work on B, which holds most of the entries of the pair: the entries of B are the
 		// inner loop of the contraction, so this pass is the longest serial stretch left in the
@@ -492,20 +492,12 @@ namespace SparseRREF {
 
 		if (invalid_key.load(std::memory_order_relaxed)) {
 			keyed_contract = false;
-			keyed_leftA = false;
 			keyed_leftB = false;
 			key_contract_A.clear();
 			key_contract_B.clear();
-			key_leftA.clear();
 			key_leftB.clear();
 		}
-		// the key of an entry in the order of the permutations, from the key array or, for a free part
-		// that is a single index, from the index itself
-		const bool keyed_leftA_single = keyed_leftA && single_leftA;
 		const bool keyed_leftB_single = keyed_leftB && single_leftB;
-		auto key_leftA_at = [&](const size_t k) -> size_t {
-			return keyed_leftA_single ? static_cast<size_t>(A.index(permA_at(k))[index_perm_A[0]]) : key_leftA[k];
-			};
 		auto key_leftB_at = [&](const size_t k) -> size_t {
 			return keyed_leftB_single ? static_cast<size_t>(index_leftB_cache[k * left_size_B]) : key_leftB[k];
 			};
@@ -542,32 +534,6 @@ namespace SparseRREF {
 		// the value at a position of the permuted order, from the copy or from the tensor itself
 		auto val_A_at = [&](const size_t k) -> const T& { return A.val(permA_at(k)); };
 		auto val_B_at = [&](const size_t k) -> const T& { return idB ? B.val(k) : val_B[k]; };
-
-		auto equal_except = [](const index_t* a, const index_t* b, const std::vector<size_t>& perm, const size_t len) {
-			for (size_t i = 0; i < len; i++) {
-				if (a[perm[i]] != b[perm[i]])
-					return false;
-			}
-			return true;
-			};
-
-		// the rows of A: consecutive entries that share the free part, which the keys of A tell apart
-		// without touching the index vectors again
-		std::vector<size_t> rowptrA;
-		rowptrA.push_back(0);
-		if (keyed_leftA) {
-			for (size_t k = 1; k < A.nnz(); k++) {
-				if (key_leftA_at(k) != key_leftA_at(k - 1))
-					rowptrA.push_back(k);
-			}
-		}
-		else {
-			for (size_t k = 1; k < A.nnz(); k++) {
-				if (!equal_except(A.index(permA_at(rowptrA.back())), A.index(permA_at(k)), index_perm_A, left_size_A))
-					rowptrA.push_back(k);
-			}
-		}
-		rowptrA.push_back(A.nnz());
 
 		// the runs of B: consecutive entries that share the contract tuple
 		std::vector<size_t> rowptrB;
@@ -617,11 +583,8 @@ namespace SparseRREF {
 			}
 		}
 
-		// when there is no table, the run of an entry of A costs a search, and the three passes look it
-		// up again each time: the first one remembers it here and the other two read it back. Only the
-		// run index is stored, its boundaries follow from rowptrB
+		// Remember non-tabulated lookups from the parallel work estimate.
 		std::vector<uint32_t> run_of_entry;
-		// only the parallel path looks a run up more than once, so only it keeps the cache
 		if (run_of_key.empty() && runsB < no_run && pool != nullptr && rowptrA.size() - 1 >= 2 * nthread)
 			run_of_entry.assign(A.nnz(), no_run);
 
@@ -631,25 +594,22 @@ namespace SparseRREF {
 		// The work of a row is the number of entries of B it reads, which is what the rows are handed
 		// out by when the contraction runs on several threads
 		auto select = [&](const size_t k, std::vector<size_t>& run_first, std::vector<size_t>& run_last,
-			std::vector<T>* run_val, const bool work_only = false) {
+			std::vector<T>* run_val) {
 			const bool tabulated = !run_of_key.empty();
-			// the passes after the work pass read the run of an entry back instead of searching it,
-			// so the test is hoisted out of the loop
+			const bool work_only = run_val == nullptr;
 			const bool cached_runs = !run_of_entry.empty();
 			size_t work = 0;
 			size_t lo = 0;
 			for (size_t ptrA = rowptrA[k]; ptrA < rowptrA[k + 1]; ptrA++) {
 				size_t run;
 
-				// the passes after the one that searched read the run back from the cache
 				if (!work_only && cached_runs) {
 					const uint32_t cached = run_of_entry[ptrA];
 					if (cached == no_run)
 						continue;
 					run = cached;
 				}
-				else {
-				if (tabulated) {
+				else if (tabulated) {
 					const size_t key = key_contract_A[ptrA];
 					if (key >= run_of_key.size())
 						continue;
@@ -702,26 +662,19 @@ namespace SparseRREF {
 					run = low;
 				}
 
-					// the pass that searched remembers the run for the passes that follow it
-					if (cached_runs)
-						run_of_entry[ptrA] = static_cast<uint32_t>(run);
-				}
+				if (work_only && cached_runs)
+					run_of_entry[ptrA] = static_cast<uint32_t>(run);
 
 				// the contract tuples of a row are distinct, so the runs it reaches are disjoint
 				if (!work_only) {
 					run_first.push_back(rowptrB[run]);
 					run_last.push_back(rowptrB[run + 1]);
+					run_val->push_back(val_A_at(ptrA));
 				}
 				work += rowptrB[run + 1] - rowptrB[run];
-				if (run_val != nullptr)
-					run_val->push_back(val_A_at(ptrA));
 			}
 			return work;
-			};
-
-		// The parallel passes count candidates, then write into disjoint slices of C.
-		struct count_sink { size_t n = 0; };
-		struct slice_sink { size_t pos; };
+		};
 
 		// Only rows reaching at least three runs use an accumulator. Keep the heap for
 		// very wide or sparsely occupied key spaces.
@@ -733,7 +686,6 @@ namespace SparseRREF {
 
 		// A single index is its own slot. Rank longer free tuples in key order so that
 		// only tuples that occur in B take a slot and the two-run merge keeps its order.
-		std::vector<index_p> free_tuple;
 		if (width && !single_leftB) {
 			std::vector<uint32_t> slot(width);
 			for (auto key : key_leftB)
@@ -742,74 +694,74 @@ namespace SparseRREF {
 			for (auto& s : slot)
 				if (s) s = count++;
 			width = count;
-			free_tuple.resize(width);
-			for (size_t b = 0; b < B.nnz(); b++) {
-				auto& key = key_leftB[b];
+			for (auto& key : key_leftB)
 				key = slot[key];
-				free_tuple[key] = index_leftB_cache.data() + b * left_size_B;
-			}
 		}
 
-		// Bound the combined scratch of all workers to about 64 MiB.
 		const size_t rows = rowptrA.size() - 1;
 		const bool parallel = pool && rows >= 2 * nthread;
 		const size_t workers = parallel ? nthread : 1;
-		if (width > (64u << 20) / workers / (sizeof(T) + sizeof(size_t) + 1))
+		if (width > (64u << 20) / (sizeof(size_t) + workers * (sizeof(T) + 1)))
 			width = 0;
-		std::vector<size_t> seen(parallel ? workers * width : 0);
+		// All contributions to a slot have the same suffix. Any one of their
+		// positions in B identifies it when the final coordinates are written.
+		std::vector<size_t> free_entry(width);
+		if (width)
+			for (size_t b = 0; b < B.nnz(); b++)
+				free_entry[key_leftB_at(b)] = b;
 		dense_cache_t<T> sums(workers * width);
 		std::vector<nonzero_cols> touched;
 		if (width)
 			touched.assign(workers, nonzero_cols(width));
 
-		auto method = [&]<typename Sink>(Sink& sink, size_t ss, size_t ee, size_t worker = 0) {
-			constexpr bool structural = std::is_same_v<Sink, count_sink>;
-			constexpr bool slice = std::is_same_v<Sink, slice_sink>;
-			index_v indexC(slice ? left_size_A : dimsC.size());
+		// Match only the contracted indices and values. The free indices of A
+		// change the output prefix, but leave the suffixes and values intact.
+		constexpr bool modular = std::is_same_v<T, ulong>;
+		std::vector<size_t> previous;
+		auto find_repeats = [&](size_t first, size_t last) {
+			if constexpr (modular) {
+				// A block reads only its own completed rows. Cap the table at 64K slots.
+				const auto bits = std::min<size_t>(std::bit_width(last - first) + 1, 16);
+				std::vector<size_t> table(size_t(1) << bits, rows);
+				constexpr uint64_t multiplier = 0x9e3779b97f4a7c15ULL;
+				for (size_t k = first; k < last; k++) {
+					const size_t start = rowptrA[k], n = rowptrA[k + 1] - start;
+					uint64_t hash = n;
+					for (size_t p = start; p < start + n; p++) {
+						hash = hash * multiplier + key_contract_A[p];
+						hash = hash * multiplier + val_A_at(p);
+					}
+					auto& r = table[(hash * multiplier) >> (64 - bits)];
+					// A collision just replaces the slot. Never reuse a row on hash alone.
+					if (r != rows && rowptrA[r + 1] - rowptrA[r] == n) {
+						const size_t other = rowptrA[r];
+						size_t j = 0;
+						while (j < n && key_contract_A[other + j] == key_contract_A[start + j]
+							&& val_A_at(other + j) == val_A_at(start + j))
+							j++;
+						if (j == n) {
+							previous[k] = r;
+							continue;
+						}
+					}
+					previous[k] = r = k;
+				}
+			}
+		};
 
-			// the row that is being built: the runs of B it reaches, the entry of A that reaches each of
-			// them, the entry of B each run is read at, and the heap that merges them; reused per row
+		auto contract_rows = [&](size_t first, size_t last, size_t worker, auto begin_row, auto emit) {
 			std::vector<size_t> run_first, run_last, pos;
 			std::vector<std::pair<size_t, size_t>> heap;
 			std::vector<T> run_val;
 
-			auto emit = [&](const index_p free_part, auto&& value) {
-				if constexpr (structural) {
-					sink.n++;
-				}
-				else {
-					const T& entry = value();
-					if (entry == 0)
-						return;
-					if constexpr (slice) {
-						// Write both free tuples directly into the preallocated result.
-						auto dst = C.index(sink.pos);
-						for (size_t i = 0; i < left_size_A; i++)
-							dst[i] = indexC[i];
-						for (size_t i = 0; i < left_size_B; i++)
-							dst[left_size_A + i] = free_part[i];
-						C.val(sink.pos++) = entry;
-					}
-					else {
-						if (left_size_B != 0)
-							s_copy(indexC.data() + left_size_A, free_part, left_size_B);
-						sink.push_back(indexC, entry);
-					}
-				}
-				};
-
-			for (size_t k = ss; k < ee; k++) {
-				// from rowptrA[k] to rowptrA[k + 1] are the same
-				auto startA = rowptrA[k];
-
-				for (size_t l = 0; l < left_size_A; l++)
-					indexC[l] = A.index(permA_at(startA))[index_perm_A[l]];
+			for (size_t k = first; k < last; k++) {
+				if (!begin_row(k))
+					continue;
 
 				run_first.clear();
 				run_last.clear();
 				run_val.clear();
-				// the structural pass does not need the values of A
-				select(k, run_first, run_last, structural ? nullptr : &run_val);
+				select(k, run_first, run_last, &run_val);
 
 				const size_t m = run_first.size();
 				if (m == 0)
@@ -818,28 +770,24 @@ namespace SparseRREF {
 				// a run holds ordered distinct free tuples, so a row that reaches one is written as is
 				if (m == 1 && left_size_B > 0) {
 					for (size_t ptrB = run_first[0]; ptrB < run_last[0]; ptrB++)
-						emit(index_leftB_cache.data() + ptrB * left_size_B,
-							[&] { return scalar_mul(run_val[0], val_B_at(ptrB), F); });
+						emit(ptrB, scalar_mul(run_val[0], val_B_at(ptrB), F));
 				}
 				// with no free index a run holds the entries that share the whole index vector, so the
 				// row adds up to a single position and there is nothing to merge
 				else if (left_size_B == 0) {
-					emit(nullptr, [&] { // one position at most: there is no free tuple to merge
-						T entry = 0;
-						for (size_t j = 0; j < m; j++) {
-							for (size_t ptrB = run_first[j]; ptrB < run_last[j]; ptrB++)
-								entry = scalar_add(entry, scalar_mul(run_val[j], val_B_at(ptrB), F), F);
-						}
-						return entry;
-						});
+					T entry = 0;
+					for (size_t j = 0; j < m; j++) {
+						for (size_t ptrB = run_first[j]; ptrB < run_last[j]; ptrB++)
+							entry = scalar_add(entry, scalar_mul(run_val[j], val_B_at(ptrB), F), F);
+					}
+					emit(0, std::move(entry));
 				}
 				// two runs merge with two pointers, which beats a heap of two entries
 				else if (m == 2) {
 					size_t p0 = run_first[0], p1 = run_first[1];
 					const bool keyed = keyed_leftB;
 					auto advance = [&](const size_t j, const size_t ptrB) {
-						emit(index_leftB_cache.data() + ptrB * left_size_B,
-							[&] { return scalar_mul(run_val[j], val_B_at(ptrB), F); });
+						emit(ptrB, scalar_mul(run_val[j], val_B_at(ptrB), F));
 						};
 					auto compare_free = [&](const size_t a, const size_t b) {
 						if (keyed)
@@ -859,10 +807,8 @@ namespace SparseRREF {
 							p1++;
 						}
 						else {
-							emit(index_leftB_cache.data() + p0 * left_size_B, [&] {
-								return scalar_add(scalar_mul(run_val[0], val_B_at(p0), F),
-									scalar_mul(run_val[1], val_B_at(p1), F), F);
-								});
+							emit(p0, scalar_add(scalar_mul(run_val[0], val_B_at(p0), F),
+								scalar_mul(run_val[1], val_B_at(p1), F), F));
 							p0++;
 							p1++;
 						}
@@ -876,17 +822,11 @@ namespace SparseRREF {
 					const size_t offset = worker * width;
 					auto& active = touched[worker];
 					for (size_t j = 0; j < m; j++) {
-						for (size_t b = run_first[j]; b < run_last[j]; b++) {
-							const size_t x = key_leftB_at(b);
-							if constexpr (structural) {
-								// Count each slot once without clearing the marks between rows.
-								auto& mark = seen[offset + x];
-								sink.n += mark != k + 1;
-								mark = k + 1;
-							}
-							else {
+						auto accumulate = [&](auto multiply) {
+							for (size_t b = run_first[j]; b < run_last[j]; b++) {
+								const size_t x = key_leftB_at(b);
 								auto& sum = sums.data()[offset + x];
-								auto product = scalar_mul(run_val[j], val_B_at(b), F);
+								auto product = multiply(val_B_at(b));
 								if (active.test(x))
 									sum = scalar_add(sum, product, F);
 								else {
@@ -894,16 +834,22 @@ namespace SparseRREF {
 									sum = std::move(product);
 								}
 							}
+						};
+						if constexpr (modular) {
+							// Shoup needs a spare bit, and the division pays off on long runs.
+							const ulong a = run_val[j], p = F.get_prime();
+							if (F.mod.norm && a < p && run_last[j] - run_first[j] >= 8) {
+								const ulong pre = n_mulmod_precomp_shoup(a, p);
+								accumulate([&](ulong b) { return n_mulmod_shoup(a, b, pre, p); });
+								continue;
+							}
 						}
+						accumulate([&](const T& b) { return scalar_mul(run_val[j], b, F); });
 					}
 					// A partial sum can cancel and later become nonzero. Filter only at emission.
-					if constexpr (!structural) {
-						active.enumerate_and_clear([&](size_t, size_t x) {
-							index_t index = static_cast<index_t>(x);
-							emit(single_leftB ? &index : free_tuple[x],
-								[&]() -> const T& { return sums.data()[offset + x]; });
-							});
-					}
+					active.enumerate_and_clear([&](size_t, size_t x) {
+						emit(free_entry[x], std::move(sums.data()[offset + x]));
+					});
 				}
 				// several runs are merged: the smallest of the entries that wait at their fronts comes
 				// first, and the ones that share a free tuple are added up
@@ -949,7 +895,8 @@ namespace SparseRREF {
 
 					while (!heap.empty()) {
 						// free_min stays valid: only the positions move below, not the cache
-						const index_p free_min = free_front(heap.front().second);
+						const size_t b = pos[heap.front().second];
+						const index_p free_min = index_leftB_cache.data() + b * left_size_B;
 						const size_t key_min = heap.front().first;
 						T entry = 0;
 
@@ -966,99 +913,183 @@ namespace SparseRREF {
 								std::pop_heap(heap.begin(), heap.end(), later);
 								heap.pop_back();
 							}
-							if constexpr (!structural)
-								entry = scalar_add(entry, scalar_mul(run_val[j], val_B_at(ptr), F), F);
+							entry = scalar_add(entry, scalar_mul(run_val[j], val_B_at(ptr), F), F);
 						} while (!heap.empty() && (keyed ? heap.front().first == key_min
 							: lexico_compare(free_front(heap.front().second), free_min, left_size_B) == 0));
 
-						emit(free_min, [&]() -> const T& { return entry; });
+						emit(b, std::move(entry));
 					}
 				}
 			}
-			};
+		};
 
-		// parallel version
-		if (parallel) {
-			size_t nblocks = rows < 64 * nthread ? nthread : 8 * nthread;
+		auto set_prefix = [&](size_t k, index_v& index) {
+			const auto prefix = A.index(permA_at(rowptrA[k]));
+			for (size_t l = 0; l < left_size_A; l++)
+				index[l] = prefix[index_perm_A[l]];
+		};
 
-			// the work of a row is the number of entries of B that it reads, which varies widely from
-			// row to row, so the rows are handed to the blocks by that work instead of by their number
-			std::vector<size_t> work_till(rows + 1, 0);
-			pool->detach_loop(0, rows, [&](const size_t k) {
-				// only the work is needed, so the two vectors stay empty and no row allocates
-				std::vector<size_t> run_first, run_last;
-				work_till[k + 1] = select(k, run_first, run_last, nullptr, true);
-				}, nblocks);
-			pool->wait();
-			for (size_t k = 0; k < rows; k++)
-				work_till[k + 1] += work_till[k];
-
-			const size_t allwork = work_till[rows];
-
-			std::vector<std::pair<size_t, size_t>> ranges(nblocks);
-			size_t start = 0;
-			for (size_t i = 0; i < nblocks; i++) {
-				const size_t target = static_cast<size_t>(static_cast<unsigned long long>(allwork) * (i + 1) / nblocks);
-				size_t end = start;
-				while (end < rows && work_till[end] < target)
-					end++;
-				if (end == start && end < rows)
-					end++;
-				ranges[i] = { start, end };
-				start = end;
-			}
-			ranges[nblocks - 1].second = rows;
-
-			// count the positions of every block first -- an upper bound, since a position whose sum
-			// cancels is not written -- so that each block can then write compactly into its own slice.
-			// The counts are stored as the offsets, so the count of a block is the difference of two
-			std::vector<size_t> start_pos(nblocks + 1, 0);
-			pool->detach_sequence(0, nblocks, [&](const size_t i) {
-				count_sink sink;
-				method(sink, ranges[i].first, ranges[i].second, thread_id());
-				start_pos[i + 1] = sink.n;
-				});
-			pool->wait();
-			for (size_t i = 0; i < nblocks; i++)
-				start_pos[i + 1] += start_pos[i];
-
-			C.reserve(start_pos[nblocks]);
-			C.resize(start_pos[nblocks]);
-			std::vector<size_t> written(nblocks, 0);
-			pool->detach_sequence(0, nblocks, [&](const size_t i) {
-				slice_sink sink{ start_pos[i] };
-				method(sink, ranges[i].first, ranges[i].second, thread_id());
-				written[i] = sink.pos - start_pos[i];
-				});
-			pool->wait();
-
-			// a cancelled position leaves a hole at the end of the slice of its block, so the slices
-			// behind the first hole slide down; without a hole this only walks the blocks
-			size_t hole = 0;
-			for (size_t i = 0; i < nblocks; i++) {
-				if (hole != 0) {
-					// element wise, not a memmove: a memmove bit copies the values, and the copies it
-					// leaves in the moved-from slots are destroyed by release() as well, which frees
-					// their data twice for a type with a destructor
-					const size_t dst = start_pos[i] - hole;
-					std::move(C.data.colptr + start_pos[i] * C.rank(),
-						C.data.colptr + (start_pos[i] + written[i]) * C.rank(),
-						C.data.colptr + dst * C.rank());
-					std::move(C.data.valptr + start_pos[i], C.data.valptr + start_pos[i] + written[i],
-						C.data.valptr + dst);
-				}
-				hole += start_pos[i + 1] - start_pos[i] - written[i];
-			}
-			C.resize(start_pos[nblocks] - hole);
-
-			return C;
-		}
-		else {
-			method(C, 0, rows);
-			// This path grows C by push_back, so its capacity can be twice what it holds.
+		if (!parallel) {
+			index_v index(dimsC.size());
+			contract_rows(0, rows, 0, [&](size_t k) {
+				set_prefix(k, index);
+				return true;
+			}, [&](size_t b, T&& value) {
+				if (value == 0)
+					return;
+				if (left_size_B)
+					std::copy_n(index_leftB_cache.data() + b * left_size_B, left_size_B, index.data() + left_size_A);
+				C.push_back(index, value);
+			});
 			C.shrink_to_fit();
 			return C;
 		}
+
+		size_t nblocks = rows < 64 * nthread ? nthread : 8 * nthread;
+
+		// the work of a row is the number of entries of B that it reads, which varies widely from
+		// row to row, so the rows are handed to the blocks by that work instead of by their number
+		std::vector<size_t> work_till(rows + 1, 0);
+		pool->detach_loop(0, rows, [&](const size_t k) {
+			// only the work is needed, so the two vectors stay empty and no row allocates
+			std::vector<size_t> run_first, run_last;
+			work_till[k + 1] = select(k, run_first, run_last, nullptr);
+		}, nblocks);
+		pool->wait();
+		for (size_t k = 0; k < rows; k++)
+			work_till[k + 1] += work_till[k];
+
+		const size_t allwork = work_till[rows];
+
+		std::vector<std::pair<size_t, size_t>> ranges(nblocks);
+		size_t start = 0;
+		for (size_t i = 0; i < nblocks; i++) {
+			const size_t target = static_cast<size_t>(static_cast<unsigned long long>(allwork) * (i + 1) / nblocks);
+			size_t end = start;
+			while (end < rows && work_till[end] < target)
+				end++;
+			if (end == start && end < rows)
+				end++;
+			ranges[i] = { start, end };
+			start = end;
+		}
+		ranges[nblocks - 1].second = rows;
+
+		// Keep each distinct result row once, as positions in B and coefficients.
+		// Prefix sums over the block sizes then give disjoint final COO slices.
+		const bool reuse = modular && keyed_contract && allwork / A.nnz() >= 32;
+		const size_t max_row_nnz = left_size_B == 0 ? 1 : (width ? width : B.nnz());
+		if (reuse)
+			previous.resize(rows);
+		auto assemble = [&](auto slot) {
+			using slot_t = decltype(slot);
+			using value_t = std::conditional_t<modular, slot_t, T>;
+			using entry_t = std::pair<slot_t, value_t>;
+			struct block {
+				std::vector<size_t> offsets;
+				std::vector<entry_t> entries;
+			};
+			// Blocks have roughly equal work. If many products collapse into the
+			// same slots, use the last block on each worker to size the next one.
+			const size_t initial = (128u << 20) / nblocks / sizeof(entry_t);
+			std::vector<size_t> reserve_hint(workers, initial);
+			std::vector<block> blocks(nblocks);
+			std::vector<size_t> start_pos(nblocks + 1);
+			pool->detach_sequence(0, nblocks, [&](size_t i) {
+				const auto [first, last] = ranges[i];
+				block part;
+				if (reuse)
+					find_repeats(first, last);
+
+				// Allow for overlaps and avoid reserving space for repeated rows.
+				size_t capacity = 0;
+				for (size_t k = first; k < last; k++) {
+					if (reuse && previous[k] != k)
+						continue;
+					const size_t work = work_till[k + 1] - work_till[k];
+					capacity += std::min(work, max_row_nnz);
+				}
+				const size_t worker = thread_id();
+				part.entries.reserve(std::min(capacity, reserve_hint[worker]));
+				part.offsets.resize(last - first + 1);
+				size_t repeated = 0;
+				contract_rows(first, last, worker, [&](size_t k) {
+					part.offsets[k - first] = part.entries.size();
+					if (!reuse || previous[k] == k)
+						return true;
+					const size_t r = previous[k] - first;
+					repeated += part.offsets[r + 1] - part.offsets[r];
+					return false;
+				}, [&](size_t b, T&& value) {
+					if (value == 0)
+						return;
+					if constexpr (modular)
+						part.entries.emplace_back(static_cast<slot_t>(b), static_cast<slot_t>(value));
+					else
+						part.entries.emplace_back(b, std::move(value));
+				});
+				const size_t used = part.entries.size();
+				part.offsets.back() = used;
+				start_pos[i + 1] = used + repeated;
+
+				// Leave room for variation, but release large unused tails before
+				// allocating C. Both growth and trimming stay local to this worker.
+				reserve_hint[worker] = used < capacity / 2 ? std::min(initial, used + used / 4) : initial;
+				if (used < part.entries.capacity() / 2)
+					part.entries.shrink_to_fit();
+				blocks[i] = std::move(part);
+			});
+			pool->wait();
+
+			for (size_t i = 0; i < nblocks; i++)
+				start_pos[i + 1] += start_pos[i];
+			C.data.reserve(start_pos.back(), /*for_overwrite=*/true);
+			C.resize(start_pos.back());
+
+			pool->detach_sequence(0, nblocks, [&](size_t i) {
+				const auto [first, last] = ranges[i];
+				auto part = std::move(blocks[i]);
+				index_v prefix(left_size_A);
+				size_t out = start_pos[i];
+				for (size_t k = first; k < last; k++) {
+					const size_t r = (reuse ? previous[k] : k) - first;
+					const size_t begin = part.offsets[r], end = part.offsets[r + 1];
+					if (begin == end)
+						continue;
+					set_prefix(k, prefix);
+					// Only plain modular coefficients can occur in more than one row.
+					for (size_t j = begin; j < end; j++) {
+						auto& [b, value] = part.entries[j];
+						auto dst = C.index(out);
+						C.val(out++) = std::move(value);
+						if (left_size_A == 2 && left_size_B == 2) {
+							std::copy_n(prefix.data(), 2, dst);
+							std::copy_n(index_leftB_cache.data() + 2 * size_t(b), 2, dst + 2);
+						}
+						else {
+							for (size_t l = 0; l < left_size_A; l++)
+								dst[l] = prefix[l];
+							for (size_t l = 0; l < left_size_B; l++)
+								dst[left_size_A + l] = index_leftB_cache[b * left_size_B + l];
+						}
+					}
+				}
+			});
+			pool->wait();
+		};
+		// Both the suffix position and a reduced coefficient must fit.
+		if constexpr (modular) {
+			const auto bound = std::max<uint64_t>(B.nnz(), F.get_prime());
+			if (bound <= UINT16_MAX)
+				assemble(uint16_t{});
+			else if (bound <= UINT32_MAX)
+				assemble(uint32_t{});
+			else
+				assemble(uint64_t{});
+		}
+		else
+			assemble(size_t{});
+		return C;
 	}
 
 	template <typename index_t, typename T>
@@ -1092,13 +1123,14 @@ namespace SparseRREF {
 		// tensor_contract returns the order [A except a] ++ [B except 0], so perm[i] is the old slot of
 		// the new slot i, and the rank of the result fixes the size of perm
 		auto C = tensor_contract(A, B, a, 0, F, pool);
+		if (a + 1 == rankA || rankB == 1)
+			return C;
 
 		std::vector<size_t> perm;
 		perm.reserve(rankA + rankB - 2);
 		for (size_t k = 0; k < a; k++)
 			perm.push_back(k);
-		if (rankB > 1)
-			perm.push_back(rankA - 1);
+		perm.push_back(rankA - 1);
 		for (size_t k = a; k + 1 < rankA; k++)
 			perm.push_back(k);
 		for (size_t k = rankA; k + 1 < rankA + rankB - 1; k++)
@@ -1129,18 +1161,13 @@ namespace SparseRREF {
 			return sparse_tensor<T, index_t, SPARSE_COO>();
 		}
 
-		if (i > j)
-			return tensor_contract(A, j, i, F, pool);
-
-		// then i < j
-
-		std::vector<size_t> dimsA = A.dims();
-		auto rank = A.rank();
-
-		std::vector<size_t> dimsC;
-		for (size_t k = 0; k < dimsA.size(); k++) {
-			if (k != i && k != j)
-				dimsC.push_back(dimsA[k]);
+		const auto rank = A.rank();
+		std::vector<size_t> dimsC, free_axes;
+		for (size_t k = 0; k < rank; k++) {
+			if (k != i && k != j) {
+				dimsC.push_back(A.dim(k));
+				free_axes.push_back(k);
+			}
 		}
 
 		std::vector<size_t> equal_ind_list;
@@ -1182,37 +1209,37 @@ namespace SparseRREF {
 			}
 		}
 
-		std::vector<size_t> index_perm;
-		for (size_t k = 0; k < rank; k++) {
-			if (k != i && k != j)
-				index_perm.push_back(k);
-		}
-		index_perm.push_back(i);
-		index_perm.push_back(j);
+		sparse_tensor<T, index_t, SPARSE_COO> C(dimsC, 0);
+		if (equal_ind_list.empty())
+			return C;
 
-		auto perm = perm_init(equal_ind_list.size());
+		// Only the free axes determine the output order. Sort the matches themselves.
 		auto by_index = [&](size_t a, size_t b) {
-			return lexico_compare(A.index(equal_ind_list[a]), A.index(equal_ind_list[b]), index_perm) < 0;
-			};
-		parallel_sort(perm.begin(), perm.end(), by_index, pool);
+			return lexico_compare(A.index(a), A.index(b), free_axes) < 0;
+		};
+		if (!std::is_sorted(equal_ind_list.begin(), equal_ind_list.end(), by_index))
+			parallel_sort(equal_ind_list.begin(), equal_ind_list.end(), by_index, pool);
 
-		std::vector<size_t> rowptr;
-		rowptr.push_back(0);
-		auto equal_except_ij = [&](const index_t* a, const index_t* b) {
-			// do not compare the i-th and j-th index
-			for (size_t k = 0; k < rank; k++)
-				if (k != i && k != j && a[k] != b[k])
-					return false;
-			return true;
-			};
-
-		for (size_t k = 1; k < equal_ind_list.size(); k++) {
-			if (!equal_except_ij(A.index(equal_ind_list[perm[k]]), A.index(equal_ind_list[perm[rowptr.back()]])))
+		std::vector<size_t> rowptr{ 0 };
+		for (size_t k = 1; k < equal_ind_list.size(); k++)
+			if (by_index(equal_ind_list[k - 1], equal_ind_list[k]))
 				rowptr.push_back(k);
-		}
 		rowptr.push_back(equal_ind_list.size());
 
-		sparse_tensor<T, index_t, SPARSE_COO> C(dimsC);
+		auto merge_rows = [&](auto& out, size_t first, size_t last) {
+			index_v indexC(free_axes.size());
+			for (size_t k = first; k < last; ++k) {
+				T entry = 0;
+				for (size_t m = rowptr[k]; m < rowptr[k + 1]; ++m)
+					entry = scalar_add(entry, A.val(equal_ind_list[m]), F);
+				if (entry == 0)
+					continue;
+				const auto src = A.index(equal_ind_list[rowptr[k]]);
+				for (size_t l = 0; l < free_axes.size(); ++l)
+					indexC[l] = src[free_axes[l]];
+				out.push_back(indexC, entry);
+			}
+		};
 
 		// the merge cost scales with the number of matched entries, so a small match set stays on one
 		// thread even when a pool is available, since the dispatch overhead would dominate
@@ -1245,28 +1272,9 @@ namespace SparseRREF {
 			// scheduler decides which thread runs which block
 			std::vector<sparse_tensor<T, index_t, SPARSE_COO>> Cs(nblocks, C);
 
-			auto method = [&](const size_t blk) {
-				index_v indexC;
-				indexC.reserve(rank - 2);
-				for (size_t k = ranges[blk].first; k < ranges[blk].second; k++) {
-					// from rowptr[k] to rowptr[k + 1] are the same
-					auto start = rowptr[k];
-					auto end = rowptr[k + 1];
-					T entry = 0;
-					for (size_t m = start; m < end; m++) {
-						entry = scalar_add(entry, A.val(equal_ind_list[perm[m]]), F);
-					}
-					if (entry != 0) {
-						indexC.clear();
-						for (size_t l = 0; l < A.rank(); l++)
-							if (l != i && l != j)
-								indexC.push_back(A.index(equal_ind_list[perm[start]])[l]);
-						Cs[blk].push_back(indexC, entry);
-					}
-				}
-				};
-
-			pool->detach_sequence(0, nblocks, method);
+			pool->detach_sequence(0, nblocks, [&](size_t blk) {
+				merge_rows(Cs[blk], ranges[blk].first, ranges[blk].second);
+			});
 			pool->wait();
 
 			// merge the results: the blocks cover increasing rows, so Cs is ordered
@@ -1290,24 +1298,7 @@ namespace SparseRREF {
 			pool->wait();
 		}
 		else {
-			index_v indexC;
-			indexC.reserve(rank - 2);
-			for (size_t k = 0; k < rowptr.size() - 1; k++) {
-				// from rowptr[k] to rowptr[k + 1] are the same
-				auto start = rowptr[k];
-				auto end = rowptr[k + 1];
-				T entry = 0;
-				for (size_t m = start; m < end; m++) {
-					entry = scalar_add(entry, A.val(equal_ind_list[perm[m]]), F);
-				}
-				if (entry != 0) {
-					indexC.clear();
-					for (size_t l = 0; l < A.rank(); l++)
-						if (l != i && l != j)
-							indexC.push_back(A.index(equal_ind_list[perm[start]])[l]);
-					C.push_back(indexC, entry);
-				}
-			}
+			merge_rows(C, 0, rowptr.size() - 1);
 		}
 
 		// the sequential path above grows C by push_back, so the result can hold twice what it needs;
@@ -1585,7 +1576,7 @@ namespace SparseRREF {
 
 		std::vector<std::vector<size_t>> entry_value(nthread, std::vector<size_t>(nlabels, 0));
 		std::vector<std::vector<size_t>> new_key(nthread, std::vector<size_t>(nlabels, 0));
-		std::vector<size_t> join_slot, new_slot, fuse_slot, drop_slot;
+		std::vector<size_t> join_slot, new_slot, fuse_slot;
 
 		for (size_t i = 0; i < nt; i++) {
 			if (acc.count == 0)
@@ -1593,30 +1584,19 @@ namespace SparseRREF {
 
 			join_slot.clear();
 			new_slot.clear();
-			for (auto slot : each_slot[i]) {
-				if (open[slot])
-					join_slot.push_back(slot);
-				else
-					new_slot.push_back(slot);
-			}
-
-			// a label is summed out once no tensor below can hold it: its value is not constrained anymore,
-			// so the entries that agree on the other slots are added up. A label that the tensor has in
-			// common with the accumulator is left out of the new key right away, which adds it up while the
-			// tensor is joined, and the others are summed out below.
 			fuse_slot.clear();
-			drop_slot.clear();
-			for (auto slot : join_slot) {
-				if (last_tensor[slot] == i && occurrence[slot] > 1)
-					fuse_slot.push_back(slot);
-			}
-			for (auto slot : new_slot) {
-				if (last_tensor[slot] == i && occurrence[slot] > 1)
-					drop_slot.push_back(slot);
-			}
-			for (auto slot : new_slot) {
-				if (last_tensor[slot] != i || occurrence[slot] == 1)
+			// Repeated labels local to this tensor only need the diagonal check below.
+			for (auto slot : each_slot[i]) {
+				const bool summed = last_tensor[slot] == i && occurrence[slot] > 1;
+				if (open[slot]) {
+					join_slot.push_back(slot);
+					if (summed)
+						fuse_slot.push_back(slot);
+				}
+				else if (!summed) {
+					new_slot.push_back(slot);
 					open[slot] = true;
+				}
 			}
 
 			// an index of the accumulator over the tuple of the slots the tensor has in common with it:
@@ -1708,22 +1688,6 @@ namespace SparseRREF {
 				}
 			}
 			acc = std::move(next[0]);
-
-			if (!drop_slot.empty()) {
-				accumulator_t reduced;
-				reduced.init(nlabels, acc.count);
-				for (size_t a = 0; a < acc.count; a++) {
-					const size_t* akey = acc.keys.data() + a * nlabels;
-					std::copy(akey, akey + nlabels, key.begin());
-					for (auto slot : drop_slot)
-						key[slot] = 0;
-					const size_t pos = reduced.find_or_insert(key.data());
-					reduced.vals[pos] = scalar_add(reduced.vals[pos], acc.vals[a], F);
-				}
-				for (auto slot : drop_slot)
-					open[slot] = false;
-				acc = std::move(reduced);
-			}
 		}
 
 		// every label that occurs more than once has been summed out, so the slots left in a key are the

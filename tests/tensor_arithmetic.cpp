@@ -41,6 +41,27 @@ static void check_sum(const field_t& F) {
         for (size_t k = 0; k < A.nnz(); ++k)
             check(A.index_vector(k) == expected.index_vector(k) && A.val(k) == expected.val(k));
     }
+
+    // Identical coordinates with cancellations before and between surviving entries.
+    sparse_tensor<T, int, SPARSE_COO> a({2, 2}, 4), b({2, 2}, 4);
+    for (int i = 0; i < 2; ++i)
+        for (int j = 0; j < 2; ++j) {
+            a.push_back({i, j}, T(1));
+            b.push_back({i, j}, j ? T(i + 1) : scalar_neg(T(1), F));
+        }
+    auto c = tensor_add(a, b, F);
+    tensor_sum_replace(a, b, F);
+    check(a.alloc() == 4 && a.nnz() == 2 && c.nnz() == 2);
+    for (int i = 0; i < 2; ++i) {
+        check(c.index_vector(i) == std::vector<int>{i, 1} && c.val(i) == i + 2);
+        check(a.index_vector(i) == c.index_vector(i) && a.val(i) == c.val(i));
+    }
+
+    // Equal input order alone does not imply that the sum is sorted.
+    auto unsorted = b.transpose({1, 0}, nullptr, false);
+    auto twice = tensor_add(unsorted, unsorted, F);
+    check(twice.nnz() == 4 && twice.check_sorted());
+    check(twice.index_vector(1) == std::vector<int>{0, 1} && twice.val(1) == scalar_neg(T(2), F));
 }
 
 int main() {
@@ -51,6 +72,17 @@ int main() {
     check_product(F, pool, 3);
     check_sum<ulong>(F);
     check_sum<rat_t>(field_t(FIELD_QQ));
+
+    Tensor binary({3});
+    binary.push_back({0}, 1);
+    binary.push_back({2}, 1);
+    tensor_sum_replace(binary, binary, field_t(FIELD_Fp, 2));
+    check(binary.nnz() == 0 && binary.dim(0) == 3);
+
+    sparse_tensor<rat_t, int, SPARSE_COO> q({5});
+    for (int i = 0; i < 5; ++i) q.push_back({i}, rat_t(i + 1, 7));
+    auto square = tensor_product(q, q, field_t(FIELD_QQ));
+    check(square.nnz() == 25 && square.val(23) == rat_t(20, 49));
 
     Tensor M({2, 3});
     M.push_back({0, 2}, 2);
@@ -72,4 +104,14 @@ int main() {
     check(D.dims() == std::vector<size_t>{2, 6, 5} && D.nnz() == 2);
     check(D.index_vector(0) == std::vector<int>{1, 1, 4} && D.val(0) == 4);
     check(D.index_vector(1) == std::vector<int>{1, 5, 0} && D.val(1) == 6);
+
+    // Label 1 is local to E, while label 0 still has to match M.
+    Tensor E({2, 3, 3});
+    E.push_back({0, 0, 0}, 1);
+    E.push_back({0, 0, 1}, 5);
+    E.push_back({0, 2, 2}, 2);
+    E.push_back({1, 0, 0}, 4);
+    E.push_back({1, 1, 1}, 3);
+    auto sums = einstein_sum<int, ulong>({&E, &M}, {{0, 1, 1}, {0, 2}}, F, &pool);
+    check(sums.nnz() == 1 && sums.index(0)[0] == 2 && sums.val(0) == 6);
 }

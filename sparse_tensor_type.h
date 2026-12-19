@@ -16,6 +16,7 @@
 #include <iostream>
 #include <iterator>
 #include <limits>
+#include <memory>
 #include <numeric>
 #include <span>
 #include <type_traits>
@@ -182,26 +183,21 @@ namespace SparseRREF {
 		// IMPORTANT: it only affects the capacity of colptr and valptr and do nothing on
 		// rowptr, dims (and of course nnz), so be careful when using it, it may leads to
 		// alloc < nnz() and cause memory corruption
-		void reserve(const size_t size) {
+		void reserve(const size_t size, bool for_overwrite = false) {
 			if (size == alloc)
 				return;
 			if (size == 0) {
 				release(); // capacity only: the shape and the rowptr stay as they are
 				return;
 			}
-			if (alloc == 0) {
-				alloc = size;
-				colptr = s_malloc<index_t>(size * (rank - 1));
-				valptr = s_malloc<T>(size);
-				for (size_t i = 0; i < size; i++)
-					new (valptr + i) T();
-				return;
-			}
 			colptr = s_realloc<index_t>(colptr, size * (rank - 1));
 			if (size > alloc) {
 				valptr = s_realloc<T>(valptr, size);
-				for (size_t i = alloc; i < size; i++)
-					new (valptr + i) T();
+				// Default construction skips scalar zeroing and still constructs rat_t.
+				if (for_overwrite)
+					std::uninitialized_default_construct_n(valptr + alloc, size - alloc);
+				else
+					std::uninitialized_value_construct_n(valptr + alloc, size - alloc);
 			}
 			else if (size < alloc) {
 				for (size_t i = size; i < alloc; i++)
