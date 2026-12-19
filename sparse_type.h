@@ -10,6 +10,8 @@
 #ifndef SPARSE_TYPE_H
 #define SPARSE_TYPE_H
 
+#include <cassert>
+#include <cstdint>
 #include <limits>
 #include <numeric>
 
@@ -23,6 +25,14 @@ namespace SparseRREF {
 		SPARSE_LR,   // List of rows
 		SPARSE_OTHER  // Other types
 	};
+
+	// whether p points at one of the n objects of the array at base: pointer values are compared as
+	// integers, since the operators on pointers to unrelated objects have no defined order
+	template <typename T>
+	inline bool in_span(const T* p, const T* base, const size_t n) {
+		return reinterpret_cast<uintptr_t>(p) >= reinterpret_cast<uintptr_t>(base)
+			&& reinterpret_cast<uintptr_t>(p) < reinterpret_cast<uintptr_t>(base) + n * sizeof(T);
+	}
 
 	template <Flint::builtin_integral index_t = int>
 	struct pivot_t {
@@ -263,7 +273,10 @@ namespace SparseRREF {
 				&& std::equal(this_temp.entries, this_temp.entries + this_temp._nnz, other_temp.entries);
 		}
 
+		// val must not refer to an entry of this vector: it is read after reserve() may have moved the
+		// buffer (as with an insert of the vector's own element)
 		inline void push_back(const index_t index, const T& val) {
+			assert(!in_span(&val, entries, _alloc));
 			if (_nnz + 1 > _alloc)
 				reserve((1 + _alloc) * 2); // +1 to avoid _alloc = 0
 			indices[_nnz] = index;
@@ -272,6 +285,7 @@ namespace SparseRREF {
 		}
 
 		inline void push_back(const index_t index, T&& val) {
+			assert(!in_span(&val, entries, _alloc));
 			if (_nnz + 1 > _alloc)
 				reserve((1 + _alloc) * 2); // +1 to avoid _alloc = 0
 			indices[_nnz] = index;
@@ -928,10 +942,11 @@ namespace SparseRREF {
 		using interval_t = std::pair<index_t, index_t>;
 
 		// dims and rowptr must not be empty, so that nnz(), check_sorted() and row() are defined on
-		// every instance: the empty tensor is dims {0} / rank 1 / rowptr {0,0}, which is safe in
-		// both representations (COO nnz() is rowptr[1], CSR nnz() is rowptr[dims[0]])
+		// every instance: the empty state is dims {1} / rank 1 / rowptr {0,0}. dims[0] is the one row
+		// of the COO layout, so the struct's nnz() (rowptr[dims[0]]) and the COO nnz() (rowptr[1])
+		// agree, and a cleared tensor can be resized into a scalar.
 		void init_empty() {
-			dims.assign(1, 0);
+			dims.assign(1, 1);
 			rank = 1;
 			rowptr.assign(2, 0);
 			alloc = 0;
@@ -944,9 +959,10 @@ namespace SparseRREF {
 			init_empty();
 		}
 
-		// Constructor with dimensions
+		// (Re)initialise with the given dimensions, releasing the old storage first.
 		// we require that rank >= 2
 		void init(const std::vector<size_t>& l, const size_t aoc = 8) {
+			release();
 			dims = l;
 			rank = l.size();
 			rowptr = std::vector<size_t>(l[0] + 1, 0);
@@ -1179,8 +1195,10 @@ namespace SparseRREF {
 
 		// The one place where an entry is put into the buffer: make room at `index` by moving the whole
 		// tail of the buffer up by one entry, write the labels and the value there, and let every row
-		// from l[0] on count the new entry
+		// from l[0] on count the new entry. val must not refer into this tensor's own valptr: reserve()
+		// may move it and the shift below rewrites the slot before val is read.
 		void insert_at(const index_v& l, const T& val, const size_t index) {
+			assert(!in_span(&val, valptr, alloc));
 			const size_t nnz = this->nnz();
 			if (nnz + 1 > alloc)
 				reserve((alloc + 1) * 2);
@@ -1198,6 +1216,8 @@ namespace SparseRREF {
 		// where an ordered search puts l, and whether that position already holds it (the search never
 		// leaves the row of l[0]; a caller that replaces an entry neither of them changes the nnz)
 		size_t entry_pos(const index_v& l) const {
+			if (rank == 1)
+				return 0; // no coordinate to search: a scalar has one position
 			return (entry_lower_bound(l) - colptr) / (rank - 1);
 		}
 
@@ -1697,6 +1717,10 @@ namespace SparseRREF {
 		// extract a (rank-1) tensor by fixing the first index
 		sparse_tensor_struct<T, index_t> extract(const index_t index, thread_pool* pool = nullptr) const {
 			// Note: require sorted/perm to ensure correctness
+			if (rank <= 1) {
+				report_error("sparse_tensor_struct.extract: a rank 1 tensor cannot be extracted");
+				return {};
+			}
 			if (index < 0) {
 				report_error("sparse_tensor_struct.extract: expect non-negative indices.");
 				return {};
@@ -1905,6 +1929,18 @@ namespace SparseRREF {
 		}
 
 		sparse_tensor_struct<T, index_t> transpose(const std::vector<size_t>& perm, thread_pool* pool = nullptr, const bool sort_ind = true) const {
+			if (perm.size() != rank) {
+				report_error("sparse_tensor_struct.transpose: perm must have one entry per rank");
+				return {};
+			}
+			std::vector<bool> seen(rank, false);
+			for (size_t i = 0; i < rank; i++) {
+				if (perm[i] >= rank || seen[perm[i]]) {
+					report_error("sparse_tensor_struct.transpose: perm must be a permutation");
+					return {};
+				}
+				seen[perm[i]] = true;
+			}
 			if (rank == 1)
 				return *this;
 			std::vector<size_t> lperm(rank);
@@ -2077,6 +2113,7 @@ namespace SparseRREF {
 		const T& val(const size_t i) const { return data.valptr[i]; }
 		bool check_sorted() const { return data.check_sorted(); }
 		void zero() { data.zero(); }
+		// val must not refer into this tensor's own valptr (see insert_at)
 		void insert(const index_v& l, const T& val, bool mode = true) { data.insert(l, val, mode); }
 		void push_back(const index_v& l, const T& val) { data.push_back(l, val); }
 		void canonicalize() { data.canonicalize(); }
@@ -2263,12 +2300,15 @@ namespace SparseRREF {
 
 		// convert a sparse matrix to a sparse tensor
 		void convert_from_sparse_mat(const sparse_mat<T, index_t>& mat, thread_pool* pool = nullptr, const bool sort_ind = true) {
+			const auto old_rank = data.rank;
 			data.dims = { mat.nrow, mat.ncol };
 			data.rank = 2;
 
 			auto nnz = mat.nnz();
 			if (alloc() < nnz)
 				reserve(nnz);
+			else if (alloc() != 0 && old_rank != 2)
+				data.colptr = s_realloc<index_t>(data.colptr, alloc() * (data.rank - 1));
 
 			// compute the rowptr
 			data.rowptr.resize(mat.nrow + 1, 0);
@@ -2580,9 +2620,14 @@ namespace SparseRREF {
 			data.rank = new_dims.size() + 1;
 		}
 
+		// val must not refer into this tensor's own valptr (see insert_at)
 		inline void insert(const index_v& l, const T& val, bool mode = true) { data.insert(prepend_num(l), val, mode); }
 		inline void insert_add(const index_v& l, const T& val) { data.insert_add(prepend_num(l), val); }
+		// l and new_val must not refer into this tensor's own buffers: they are read after reserve() may
+		// have moved them (the same rule as inserting a vector's own element)
 		void push_back(const_index_p l, const T& new_val) {
+			assert(!in_span(l, data.colptr, data.alloc * (data.rank - 1)));
+			assert(!in_span(&new_val, data.valptr, data.alloc));
 			auto n_nnz = nnz();
 			if (n_nnz + 1 > data.alloc)
 				reserve((data.alloc + 1) * 2);

@@ -77,6 +77,79 @@ static void check_copies() {
     check_empty_copy(CSR({0, 3}, 0));
 }
 
+static void check_scalar_state(thread_pool& pool) {
+    // A cleared COO is a scalar: its struct nnz() (rowptr[dims[0]]) and the COO nnz() (rowptr[1])
+    // must agree once it is resized into one value, and the struct operations must keep it so.
+    COO a({2, 2}, 8);
+    a.push_back({0, 1}, 3);
+    a.clear();
+    check(a.nnz() == 0 && a.data.nnz() == 0 && a.rank() == 0);
+    a.resize(1);
+    a.val(0) = 5;
+    check(a.nnz() == 1 && a.data.nnz() == 1);
+    a.shrink_to_fit();
+    check(a.nnz() == 1 && a.alloc() == 1 && a.val(0) == 5);
+    a.canonicalize();
+    check(a.data.rowptr.size() == 2 && a.nnz() == 1 && a.val(0) == 5);
+    a.sort_indices(&pool);
+    check(a.nnz() == 1 && a.alloc() == 1 && a.val(0) == 5);
+    const COO copy(a);
+    same(a, copy);
+
+    a.clear();
+    a.insert({}, 4);
+    check(a.nnz() == 1 && a.val(0) == 4);
+    a.insert_add({}, 3);
+    check(a.nnz() == 1 && a.val(0) == 7);
+}
+
+struct lifetime {
+    static inline int alive = 0;
+    lifetime() { ++alive; }
+    lifetime(const lifetime&) { ++alive; }
+    ~lifetime() { --alive; }
+    lifetime& operator=(const lifetime&) = default;
+};
+
+static void check_rank_change() {
+    // a rank-1 CSR tensor assigned a sparse matrix: colptr has to grow with the new rank
+    CSR a({2, 3});
+    a.push_back({0, 1}, 2);
+    auto v = a.extract(0, 0);
+    check(v.rank() == 1 && v.dims() == std::vector<size_t>{3});
+    sparse_mat<rat_t, int> m(2, 2);
+    m[1].push_back(0, 5);
+    v = m;
+    check(v.rank() == 2 && v.dims() == std::vector<size_t>{2, 2} && v.nnz() == 1);
+    check(v.index(0)[0] == 0 && v.val(0) == 5);
+
+    // extracting from a rank-1 tensor would be a rank-0 result, which CSR cannot express
+    CSR w({2, 3});
+    w.push_back({0, 1}, 2);
+    auto s = w.extract(0, 0).extract(0, 1);
+    check(s.nnz() == 0);
+}
+
+static void check_reinit() {
+    {
+        sparse_tensor<lifetime, int, SPARSE_COO> a({2, 2}, 12);
+        a.init({3, 2}, 2);
+        check(lifetime::alive == 2);
+    }
+    check(lifetime::alive == 0);
+}
+
+static void check_bad_perm() {
+    // a perm that is not a permutation of the rank is reported, not read out of range
+    COO a({2, 3});
+    a.push_back({0, 1}, 2);
+    check(a.transpose({0}).nnz() == 0);
+    check(a.transpose({1, 1}).nnz() == 0);
+    check(a.transpose({5, 0}).nnz() == 0);
+    check(a.transpose({1, 0}).dims() == std::vector<size_t>{3, 2});
+    same(a, a.transpose({1, 0}).transpose({1, 0}));
+}
+
 static void check_layout(thread_pool& pool) {
     CSR a({5, 4, 7});
     a.push_back({0, 2, 5}, 1);
@@ -128,5 +201,9 @@ int main() {
     Flint::set_memory_functions();
     thread_pool pool(4);
     check_copies();
+    check_scalar_state(pool);
+    check_rank_change();
+    check_reinit();
+    check_bad_perm();
     check_layout(pool);
 }
