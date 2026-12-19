@@ -344,36 +344,23 @@ namespace SparseRREF {
 		return result;
 	}
 
-	// the following two functions are used in sparse_mat_rref_reconstruct
 	template <typename index_t>
 	int_t sparse_vec_denominator_lcm(const sparse_vec<rat_t, index_t>& vec) {
 		int_t d = 1;
-		int_t den_i; // reused, den() would build and destroy an int_t per entry
-		for (size_t i = 0; i < vec.nnz(); i++) {
-			vec[i].den_to(den_i);
-			d = Flint::LCM(d, den_i);
-		}
+		for (size_t i = 0; i < vec.nnz(); i++)
+			if (!vec[i].is_integer() && (i == 0 || !vec[i].same_denominator(vec[i - 1])))
+				vec[i].lcm_den_to(d);
 		return d;
 	}
 
 	template <typename index_t>
 	int_t sparse_vec_height(const sparse_vec<rat_t, index_t>& vec) {
-		if (vec.nnz() == 0)
+		rational_height h;
+		for (size_t i = 0; i < vec.nnz(); i++)
+			h.include(vec[i]);
+		if (h.peak == 0)
 			return 1;
-		const int_t d = sparse_vec_denominator_lcm(vec);
-		int_t h = 1; // the height of an integer is at least 1
-		int_t num_i, den_i, scaled;
-		for (size_t i = 0; i < vec.nnz(); i++) {
-			vec[i].num_to(num_i);
-			vec[i].den_to(den_i);
-			// every denominator divides d, so vec[i] * d is the integer num_i * (d / den_i)
-			call_flint(fmpz_divexact, scaled, d, den_i);
-			scaled *= num_i;
-			scaled.abs_r();
-			if (scaled > h)
-				h = scaled;
-		}
-		return h;
+		return std::move(h.peak);
 	}
 
 	// debug only, not used to the large vector

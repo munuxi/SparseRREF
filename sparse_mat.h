@@ -1937,7 +1937,7 @@ namespace SparseRREF {
 	int_t sparse_mat_denominator_lcm(const sparse_mat<rat_t, index_t>& mat) {
 		int_t d = 1;
 		for (size_t i = 0; i < mat.nrow; i++) {
-			d = Flint::LCM(d, sparse_vec_denominator_lcm(mat[i]));
+			d = LCM(d, sparse_vec_denominator_lcm(mat[i]));
 		}
 		return d;
 	}
@@ -1955,6 +1955,36 @@ namespace SparseRREF {
 		}
 		return h;
 	}
+
+	// One state per worker and modulus. Every denominator obtained by
+	// reconstruction is coprime to the modulus, hence so is their LCM.
+	struct alignas(64) rational_reconstruction {
+		rational_height height;
+		int_t y;
+		bool ok = true;
+
+		void next(rat_t& q, const int_t& a, const int_t& mod, const int_t& bound) {
+			if (!ok)
+				return;
+			const auto& d = height.den;
+			centered_mul_mod(y, d, a, mod);
+
+			// y/d is congruent to a. Cancellation can shrink |y| by at most d.
+			if (y.bits() <= bound.bits() + d.bits()) {
+				q.set_fraction(y, d);
+				if (q.height_le(bound)) {
+					height.include_scaled(y);
+					return;
+				}
+			}
+			ok = rational_reconstruct_modular(q, a, mod, bound, bound);
+			if (ok) {
+				height.include(q);
+				// The peak cannot decrease as the LCM grows.
+				ok = height.peak < mod;
+			}
+		}
+	};
 
 	// In this function, we try to rref the rational matrix by first doing the rref 
 	// of the modular matrix, and then reconstruct the rational matrix from the modular matrix.
@@ -1990,7 +2020,7 @@ namespace SparseRREF {
 		pool.detach_loop(0, mat.nrow, [&](auto i) { mat[i].compress(); });
 		pool.wait();
 
-		ulong prime = n_nextprime(1ULL << 60, 0);
+		ulong prime = next_prime(1ULL << 60);
 		field_t F(FIELD_Fp, prime);
 
 		sparse_mat<ulong, index_t> matul(mat.nrow, mat.ncol);
@@ -2025,7 +2055,12 @@ namespace SparseRREF {
 
 		int_t mod = prime;
 
-		bool isok = true;
+		int_t bound = reconstruction_bound(mod);
+		const int_t height_factor = m_height * mat.ncol;
+		auto check_height = [&](const rational_height& h, const int_t& modulus) {
+			return h.peak == 0 ? height_factor < modulus : height_factor * h.peak < modulus;
+		};
+		rational_reconstruction first;
 		sparse_mat<rat_t, index_t> matq(mat.nrow, mat.ncol);
 
 		std::vector<size_t> leftrows;
@@ -2039,36 +2074,14 @@ namespace SparseRREF {
 			matq[i].resize(nnz);
 			for (size_t j = 0; j < nnz; j++) {
 				matq[i](j) = matul[i](j);
-				int_t mod1 = matul[i][j];
-				if (isok)
-					isok = Flint::rational_reconstruct(matq[i][j], mod1, mod);
+				if (first.ok)
+					first.next(matq[i][j], matul[i][j], mod, bound);
 			}
 		}
 
-		auto check_height_condition = [](const sparse_mat<rat_t, index_t>& matq,
-			const int_t& mod, const int_t& m_height) -> bool {
-			int_t d = sparse_mat_denominator_lcm(matq);
-			int_t h = 1;
-			int_t num_ij, den_ij, scaled; // reused: these are big integers
-			for (size_t i = 0; i < matq.nrow; i++) {
-				for (size_t j = 0; j < matq[i].nnz(); j++) {
-					// every denominator divides d, so matq[i][j] * d is the integer num * (d / den),
-					// and its height is its absolute value: no rational multiply, no canonicalisation
-					matq[i][j].num_to(num_ij);
-					matq[i][j].den_to(den_ij);
-					call_flint(fmpz_divexact, scaled, d, den_ij);
-					scaled *= num_ij;
-					scaled.abs_r();
-					if (scaled > h)
-						h = scaled;
-				}
-			}
-			return m_height * matq.ncol * h < mod;
-			};
-
+		bool isok = first.ok && check_height(first.height, mod);
 		sparse_mat<int_t, index_t> matz;
-		if (!isok || !check_height_condition(matq, mod, m_height)) {
-			isok = false;
+		if (!isok) {
 			matz.init(mat.nrow, mat.ncol);
 			for (size_t i = 0; i < mat.nrow; i++)
 				matz[i] = matul[i];
@@ -2097,7 +2110,7 @@ namespace SparseRREF {
 
 		while (!isok && !opt->abort) {
 			isok = true;
-			prime = n_nextprime(prime, 0);
+			prime = next_prime(prime);
 			auto ce = clocknow();
 			
 			if (verbose) {
@@ -2118,36 +2131,37 @@ namespace SparseRREF {
 			// structurally different from matz, so stop before the CRT loop below
 			if (opt->abort)
 				break;
-			std::vector<int> flags(nthreads, 1);
+			bound = reconstruction_bound(mod1);
+			std::vector<rational_reconstruction> workers(nthreads);
 			// the CRT constants only depend on the two moduli
-			const Flint::crt_ui_stream_t crt(mod, prime);
+			const crt_ui_stream_t crt(mod, prime);
 
 			pool.detach_loop<size_t>(0, leftrows.size(), [&](size_t i) {
 				if (opt->abort)
 					return;
 				size_t row = leftrows[i];
-				auto id = SparseRREF::thread_id();
-				int flag = flags[id];
+				auto& worker = workers[SparseRREF::thread_id()];
 				for (size_t j = 0; j < matul[row].nnz(); j++) {
 					crt.next(matz[row][j], matul[row][j]);
-					if (flag)
-						flag = Flint::rational_reconstruct(matq[row][j], matz[row][j], mod1);
+					worker.next(matq[row][j], matz[row][j], mod1, bound);
 				}
-				flags[id] = flag;
 				});
 
 			pool.wait();
 			if (opt->abort)
 				break;
 
-			for (auto f : flags)
-				isok = isok && f;
-
-			mod = mod1;
-
-			// if ok, check height condition
+			rational_height total;
+			for (const auto& worker : workers) {
+				if (!worker.ok) {
+					isok = false;
+					break;
+				}
+				total.merge(worker.height);
+			}
+			mod = std::move(mod1);
 			if (isok)
-				isok = check_height_condition(matq, mod, m_height);
+				isok = check_height(total, mod);
 		}
 		opt->verbose = verbose;
 

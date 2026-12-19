@@ -219,7 +219,8 @@ namespace Flint {
 
 		rat_t(const int_t& a) { init(); fmpq_set_fmpz(&_data, &a._data); }
 		rat_t(int_t&& a) noexcept { _data = { a._data,1LL }; a.init(); }
-		rat_t(const int_t& a, const int_t& b) { init(); fmpq_set_fmpz_frac(&_data, &a._data, &b._data); }
+		void set_fraction(const int_t& a, const int_t& b) { fmpq_set_fmpz_frac(&_data, a.data(), b.data()); }
+		rat_t(const int_t& a, const int_t& b) { init(); set_fraction(a, b); }
 		rat_t(int_t&& a, int_t&& b, const bool is_canonical = false) noexcept {
 			_data = { a._data, b._data };
 			a.init(); b.init(); // reset the other data to avoid double free
@@ -243,6 +244,11 @@ namespace Flint {
 
 		ulong height_bits() const { return fmpq_height_bits(&_data); }
 		bool is_integer() const { return fmpz_is_one(fmpq_denref(&_data)); }
+		bool same_denominator(const rat_t& other) const { return fmpz_equal(den_data(), other.den_data()); }
+		void lcm_den_to(int_t& d) const { fmpz_lcm(d.data(), d.data(), den_data()); }
+		bool height_le(const int_t& bound) const {
+			return fmpz_cmpabs(num_data(), bound.data()) <= 0 && fmpz_cmp(den_data(), bound.data()) <= 0;
+		}
 
 		// num() and den() build a fresh int_t, so every call copies the whole integer: use
 		// num_data()/den_data() to read in place, and num_to()/den_to() to fill a buffer that a
@@ -455,6 +461,25 @@ namespace Flint {
 		return result;
 	}
 
+	inline ulong next_prime(ulong n) { return n_nextprime(n, 0); }
+
+	// Store the centered residue of d*a, reusing the output buffer.
+	inline void centered_mul_mod(int_t& out, const int_t& d, const int_t& a, const int_t& mod) {
+		if (d == 1)
+			fmpz_smod(out.data(), a.data(), mod.data());
+		else {
+			fmpz_mul(out.data(), d.data(), a.data());
+			fmpz_smod(out.data(), out.data(), mod.data());
+		}
+	}
+
+	// Largest B with 2*B^2 < mod.
+	inline int_t reconstruction_bound(const int_t& mod) {
+		int_t bound = (mod - 1) >> 1;
+		fmpz_sqrt(bound.data(), bound.data());
+		return bound;
+	}
+
 	// Reconstructs a rational number from its residue a modulo m
 	// The function returns 1 if successful, and 0 to indicate that no solution exists.
 	// N is the bound of the abs of the numerator, D is the bound of the abs of the denominator,
@@ -492,6 +517,43 @@ namespace Flint {
 		fmpz_lcm(&result._data, &a._data, &b._data);
 		return result;
 	}
+
+	// Running common denominator and peak = max |den * x|.
+	struct rational_height {
+		int_t den = 1, peak = 0;
+
+		void include_scaled(const int_t& value) { include_scaled(value.data()); }
+		void include(const rat_t& q) { include(q.num_data(), q.den_data()); }
+		// Preserve the full denominator even when peak and den share factors.
+		void merge(const rational_height& other) { include(other.peak.data(), other.den.data()); }
+
+	private:
+		// Borrow the numerator and denominator so large entries are never copied.
+		void include_scaled(const fmpz* value) {
+			if (fmpz_cmpabs(value, peak.data()) > 0)
+				fmpz_abs(peak.data(), value);
+		}
+
+		void include(const fmpz* n, const fmpz* d) {
+			if (fmpz_equal(den.data(), d)) {
+				include_scaled(n);
+				return;
+			}
+			int_t scale, scaled;
+			if (!fmpz_divides(scale.data(), den.data(), d)) {
+				// For g = gcd(den, d), rescale the old peak by d/g and n by den/g.
+				fmpz_gcd(scale.data(), den.data(), d);
+				fmpz_divexact(scaled.data(), d, scale.data());
+				fmpz_divexact(scale.data(), den.data(), scale.data());
+				den *= scaled;
+				peak *= scaled;
+			}
+			if (fmpz_bits(n) + scale.bits() < peak.bits())
+				return;
+			fmpz_mul(scaled.data(), n, scale.data());
+			include_scaled(scaled);
+		}
+	};
 
 	// CRT
 	inline int_t CRT(const int_t& r1, const int_t& m1, ulong r2, ulong m2) {
@@ -587,6 +649,9 @@ namespace SparseRREF {
 	// scalar
 	using Flint::rat_t;
 	using Flint::int_t;
+	using Flint::rational_height;
+	using Flint::crt_ui_stream_t;
+	using Flint::next_prime;
 	// so that a call with only raw fmpz/fmpq arguments (which cannot reach Flint by ADL) is found too
 	using Flint::call_flint;
 
