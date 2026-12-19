@@ -185,37 +185,29 @@ The rational entry points exchange the matrix with the kernel as WXF: the packag
 
 See comments in [SparseRREF.wl](SparseRREF.wl) for more details.
 
-### BenchMark
+### Benchmark
 
-We compare it with [Spasm](https://github.com/cbouilla/spasm). Platform and Configuration: 
+SparseRREF v0.5.1 was faster than the published v0.5.0 time on all seven matrices. The largest speedup was **3.60×** on `bs-3`, from 11.55 to 3.21 seconds.
 
-	CPU: AMD Ryzen 9 9950X
-	MEM: 32G + SWAP on PCIE5.0 SSD
-	OS: Arch Linux x86-64
-	Compiler: gcc version 16.2.1 20260810 (GCC)
-	FLINT: v3.6.0
-	SparseRREF: v0.4.2 (right and left search) and v0.5.0 (mutual search)
-	Prime number: 1073741827 ~ 2^30
-	Configuration: 
-	  - Spasm: Default configuration for Spasm, first spasm_echelonize and then spasm_rref
-	  - SparseRREF: -V -t 16 -F Zp -p 1073741827
+All times are in seconds. SparseRREF reports the time for forward elimination and back substitution, excluding file I/O. The v0.5.1 column gives the median of three runs per matrix. The earlier columns retain the published results, including a single run per matrix for v0.5.0.
 
-The first two test matrices come from https://hpac.imag.fr; bs comes from symbolic bootstrap, and ibp comes from IBPs of Feynman integrals:
+| Matrix   | (rows, columns, input nnz, rank)       | Spasm (echelonize + RREF)  |     v0.4.2 |     v0.5.0 |     v0.5.1 |
+| -------- | -------------------------------------- | -------------------------: | ---------: | ---------: | ---------: |
+| GL7d24   | (21074, 105054, 593892, 18549)         |                 8.5 + 28.0 |       1.67 |       0.58 |   **0.42** |
+| M0,6-D10 | (1274688, 616320, 5201280, 493432)     |                 42.8 + 5.4 |      34.39 |      28.61 |  **14.72** |
+| bs-1     | (202552, 64350, 11690309, 62130)       |                  2.9 + 0.6 |       0.40 |       0.47 |   **0.32** |
+| bs-2     | (709620, 732600, 48819232, 709620)     |                   too slow |      82.24 |      11.78 |   **4.62** |
+| bs-3     | (10011551, 2958306, 33896262, 2867955) |                312 + 182.4 |      17.22 |      11.55 |   **3.21** |
+| ibp-1    | (69153, 73316, 1117324, 58252)         |              1348 + 3734.4 |       1.90 |       1.02 |   **0.87** |
+| ibp-2    | (169323, 161970, 2801475, 135009)      |                   too slow |      10.60 |       4.94 |   **3.17** |
 
-| Matrix   | (#row, #col, #non-zero-values, rank)   | Spasm (echelonize + rref)    | SparseRREF v0.4.2 | SparseRREF v0.5.0 |
-| -------- | -------------------------------------- | ---------------------------- | ----------------: | ----------------: |
-| GL7d24   | (21074, 105054, 593892, 18549)         | 8.5s + 28.0s                 |             1.67s |         **0.58s** |
-| M0,6-D10 | (1274688, 616320, 5342400, 493432)     | 42.8s + 5.4s                 |            34.39s |        **28.61s** |
-| bs-1     | (202552, 64350, 11690309, 62130)       | 2.9s + 0.6s                  |         **0.40s** |             0.47s |
-| bs-2     | (709620, 732600, 48819232, 709620)     | too slow                     |            82.24s |        **11.78s** |
-| bs-3     | (10011551, 2958306, 33896262, 2867955) | 312s + 182.4s                |            17.22s |        **11.55s** |
-| ibp-1    | (69153, 73316, 1117324, 58252)         | 1348s + 3734.4s              |             1.90s |         **1.02s** |
-| ibp-2    | (169323, 161970, 2801475, 135009)      | too slow                     |            10.60s |         **4.94s** |
+The first two matrices come from [HPAC](https://hpac.imag.fr). The `bs` matrices come from symbolic bootstrap calculations and the `ibp` matrices from integration-by-parts reductions of Feynman integrals. The `M0,6-D10` file contains 5,342,400 entries, including 141,120 explicit zeros, leaving 5,201,280 nonzeros.
 
-In one run per matrix, v0.5.0 improved on the published v0.4.2 times for six of the seven matrices. The largest speedup was **6.98×** on `bs-2`.
+#### Test configuration
 
-Some Spasm runs are slow because there is not enough physical memory and it starts swapping. In most cases
-SparseRREF uses less memory than Spasm, since its result has fewer nonzero values.
+- The v0.5.1 tests ran on an AMD Ryzen 9 9950X with 32 GiB of RAM and swap on a PCIe 5.0 SSD, using Arch Linux x86-64 under WSL 2, GCC 16.2.1 (`-O3 -std=c++20`) and FLINT 3.6.0.
+- SparseRREF used `-V -t 16 -F Zp -p 1073741827` with each version's default pivot search. Version 0.4.2 used right and left search. Versions 0.5.0 and 0.5.1 used mutual search (methods 3 and 0, respectively).
+- [Spasm](https://github.com/cbouilla/spasm) used its default configuration with the same prime. The two numbers give the times for `spasm_echelonize` and `spasm_rref`. Some runs exceeded physical memory and used swap.
 
 ### TODO
 

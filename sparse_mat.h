@@ -158,8 +158,7 @@ namespace SparseRREF {
 					.add("%*zu/%zu", bitlen_ndir, count, ndir)
 					.add("  rank: %*zu", bitlen_ndir, count)
 					.add("  nnz: %*zu", bitlen_nnz, oldnnz)
-					.add("  density: %8.6g%%", density_percent(oldnnz, mat.nrow(), mat.ncol()))
-					.add("    ");
+					.add("  density: %10.5g%%", density_percent(oldnnz, mat.nrow(), mat.ncol()));
 			}
 			depth++;
 			if (opt->abort)
@@ -1170,29 +1169,61 @@ namespace SparseRREF {
 			});
 	}
 
-	// While workers are changing rows, only the completed row count is safe to
-	// sample. The caller reports matrix statistics after the pool has stopped.
-	inline void wait_for_rref_rows(rref_option_t opt, const std::atomic<size_t>& done,
-		size_t rows, size_t rank) {
+	// Keep the same fields and widths throughout a solve, including mid-batch updates.
+	struct rref_progress {
+		size_t last, nnz, alloc;
+		int width = num_digits(nnz) + 1;
+		decltype(clocknow()) start = clocknow();
+	};
+
+	template <typename T, typename index_t>
+	void wait_for_rref_rows(rref_option_t opt, const std::atomic<size_t>& done,
+		size_t rows, size_t rank, size_t batch, const sparse_mat<T, index_t>& mat,
+		rref_progress& info, size_t total_rank = 0) {
 		auto& pool = opt->pool;
 		if (!opt->verbose) {
 			pool.wait();
 			return;
 		}
 		const size_t step = opt->print_step > 0 ? size_t(opt->print_step) : 1;
-		size_t last = 0;
+		const bool direct = total_rank != 0;
+		const size_t total = direct ? total_rank : mat.ncol;
+		const int digits = num_digits(total);
+		auto report = [&](size_t current, bool complete) {
+			if (current - info.last < step && current != total)
+				return;
+			// Only sample the matrix after the workers have finished writing rows.
+			if (complete) {
+				info.nnz = mat.nnz();
+				info.alloc = mat.alloc();
+			}
+			info.width = std::max(info.width, num_digits(info.alloc));
+			const auto now = clocknow();
+			const double speed = rate_per_second(current - info.last, usedtime(info.start, now));
+			auto line = progress(opt, direct ? "Row" : "Col");
+			line.add("%*zu/%zu", digits, current, total);
+			if (!direct)
+				line.add("  rank: %*zu", digits, rank);
+			line.add("  nnz: %*zu  alloc: %*zu", info.width, info.nnz, info.width, info.alloc);
+			if (!direct)
+				line.add("  density: %10.5g%%", density_percent(info.nnz, mat.nrow, mat.ncol));
+			line.add("  speed: %10.5g %s/s", speed, direct ? "row" : "col");
+			info.last = current;
+			info.start = now;
+		};
 		while (!pool.wait_for(progress_poll_interval)) {
 			if (opt->abort) {
 				pool.purge();
 				pool.wait();
 				return;
 			}
-			const size_t current = done.load(std::memory_order_relaxed);
-			if (current - last >= step) {
-				progress(opt, "Row").add("%zu/%zu  rank: %zu", current, rows, rank);
-				last = current;
-			}
+			// Interpolate within this pivot batch instead of restarting a row counter.
+			const size_t finished = done.load(std::memory_order_relaxed);
+			if (finished && finished < rows)
+				report(rank - batch + size_t(double(batch) * finished / rows), false);
 		}
+		if (!opt->abort)
+			report(rank, true);
 	}
 
 	// Each batch, including a group of consecutive batches, is a contiguous
@@ -1407,9 +1438,7 @@ namespace SparseRREF {
 
 		const auto nthreads = pool.get_thread_count();
 		schur_helper_buffer<T, index_t> g_helper(nthreads, mat.ncol);
-		const size_t printstep = opt->print_step > 0 ? size_t(opt->print_step) : 1;
-		size_t last = rank;
-		auto start = clocknow();
+		rref_progress info{ rank, opt->verbose ? mat.nnz() : 0, opt->verbose ? mat.alloc() : 0 };
 
 		for (size_t i = 1; i < pivots.size(); i++) {
 			if (pivots[i].size() == 0)
@@ -1449,18 +1478,9 @@ namespace SparseRREF {
 					done.fetch_add(e - s, std::memory_order_relaxed);
 				}, ((leftrows.size() < 20 * nthreads) ? 0 : leftrows.size() / 10));
 
-			wait_for_rref_rows(opt, done, leftrows.size(), rank);
+			wait_for_rref_rows(opt, done, leftrows.size(), rank, used_pivots.size(), mat, info, total_rank);
 			if (opt->abort)
 				return;
-			if (opt->verbose && (rank - last >= printstep || rank == total_rank)) {
-				const auto end = clocknow();
-				progress(opt, "Row")
-					.add("%zu/%zu", rank, total_rank)
-					.add("  nnz: %zu  alloc: %zu", mat.nnz(), mat.alloc())
-					.add("  speed: %g row/s", rate_per_second(rank - last, usedtime(start, end)));
-				last = rank;
-				start = end;
-			}
 		}
 		if (opt->verbose) {
 			progress_end(opt);
@@ -1544,9 +1564,8 @@ namespace SparseRREF {
 		}
 
 		auto rank = pivots.front().size();
-		const size_t printstep = opt->print_step > 0 ? size_t(opt->print_step) : 1;
-		size_t last = rank;
-		auto start = clocknow();
+		rref_progress info{ rank, opt->verbose ? mat.nnz() : 0, opt->verbose ? mat.alloc() : 0 };
+		info.width = num_digits(initial_nnz) + 1;
 		while (rank < mat.ncol && !leftrows.empty()) {
 			auto ps = mutual
 				? pivots_search_mutual(mat, leftrows, leftcols, columns, partial, pool)
@@ -1601,20 +1620,9 @@ namespace SparseRREF {
 			if (mutual)
 				std::erase_if(leftcols, [&](index_t c) { return columns[c].owner != SIZE_MAX; });
 
-			wait_for_rref_rows(opt, done, leftrows.size(), rank);
+			wait_for_rref_rows(opt, done, leftrows.size(), rank, n_pivots.size(), mat, info);
 			if (opt->abort)
 				return pivots;
-			if (opt->verbose && (rank - last >= printstep || rank == mat.ncol)) {
-				const auto end = clocknow();
-				const auto nnz = mat.nnz();
-				progress(opt, "Col")
-					.add("%zu/%zu  rank: %zu", rank, mat.ncol, rank)
-					.add("  nnz: %zu  alloc: %zu", nnz, mat.alloc())
-					.add("  density: %8.6g%%", density_percent(nnz, mat.nrow, mat.ncol))
-					.add("  speed: %8.6g col/s", rate_per_second(rank - last, usedtime(start, end)));
-				last = rank;
-				start = end;
-			}
 		}
 
 		if (opt->verbose)
