@@ -79,6 +79,17 @@ static void check_fill(const field_t& F, rref_option_t opt) {
         else
             check(m.rows == part.rows, "standalone partial elimination");
     }
+
+    // Replay row 7 against the normalized pivot rows, checking the skip positions.
+    const auto order = direct_pivot_order(mat.ncol, pivots);
+    schur_helper<T,I> helper(scratch, 0);
+    part[7] = mat[7];
+    check(schur_complete_sparse(part, 7, pivots[1], order, F, helper) == 6 && part[7] == mat[7],
+          "miss must return the first future pivot without changing the row");
+    check(schur_complete_sparse(part, 7, pivots[3], order, F, helper) == 0,
+          "a changed row must be checked again");
+    check(schur_complete_sparse(part, 8, pivots[1], order, F, helper) == SIZE_MAX,
+          "no future pivot");
 }
 
 static void check_group(rref_option_t opt) {

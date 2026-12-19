@@ -761,15 +761,11 @@ namespace SparseRREF {
 		size_t ncol = 0;
 		std::vector<T> cache_densed_mat;
 		std::vector<nonzero_cols> nonzero_cs;
-		std::vector<std::vector<index_t>> add_lists;
-		std::vector<std::vector<index_t>> remove_lists;
+		std::vector<std::vector<index_t>> pending;
 
-		schur_helper_buffer(size_t nthreads_, size_t ncol_) : nthreads(nthreads_), ncol(ncol_) {
-			cache_densed_mat = std::vector<T>(nthreads * ncol);
-			nonzero_cs = std::vector<nonzero_cols>(nthreads, nonzero_cols(ncol));
-			add_lists = std::vector<std::vector<index_t>>(nthreads);
-			remove_lists = std::vector<std::vector<index_t>>(nthreads);
-		}
+		schur_helper_buffer(size_t nthreads_, size_t ncol_)
+			: nthreads(nthreads_), ncol(ncol_), cache_densed_mat(nthreads * ncol),
+			  nonzero_cs(nthreads, nonzero_cols(ncol)), pending(nthreads) {}
 
 		~schur_helper_buffer() = default;
 		schur_helper_buffer(const schur_helper_buffer&) = delete;
@@ -785,42 +781,20 @@ namespace SparseRREF {
 	struct schur_helper {
 		T* cache_densed_vec = nullptr;
 		nonzero_cols* nonzero_c = nullptr;
-		std::vector<index_t>* add_list = nullptr;
-		std::vector<index_t>* remove_list = nullptr;
+		std::vector<index_t>* pending = nullptr;
 
 		schur_helper(schur_helper_buffer<T, index_t>& buffer, size_t thread_id) {
 			cache_densed_vec = buffer.cache_densed_mat.data() + thread_id * buffer.ncol;
 			nonzero_c = &buffer.nonzero_cs[thread_id];
-			add_list = &buffer.add_lists[thread_id];
-			remove_list = &buffer.remove_lists[thread_id];
+			pending = &buffer.pending[thread_id];
 		}
-	};
-
-	// The strategy of the Schur update below. The dense one asks the set of the columns present in the
-	// row about every pivot column; the buffered one keeps a histogram of that set, so that an absent
-	// pivot column is rejected with one read of a small array before the set is consulted. The dense
-	// case uses an empty filter, so its loop compiles to exactly what it was before.
-	struct no_pivot_filter {
-		bool absent(const size_t) const { return false; }
-		void add(const size_t) {}
-		void remove(const size_t) {}
-	};
-
-	template <size_t buffer_bit>
-	struct pivot_histogram {
-		static constexpr size_t buffer_size = (size_t)1 << buffer_bit;
-		std::array<size_t, buffer_size> buffer = { 0 };
-
-		bool absent(const size_t c) const { return buffer[c % buffer_size] == 0; }
-		void add(const size_t ind) { buffer[ind % buffer_size]++; }
-		void remove(const size_t ind) { buffer[ind % buffer_size]--; }
 	};
 
 	// make sure nonzero_c and tmpvec are cleared before calling this function
 	// after this function, nonzero_c and tmpvec are also cleared
 	// the pivots must have distinct rows and distinct columns, none of them row k: a column given twice
 	// would be inserted into and erased from the set twice, which desynchronises its count
-	template <typename T, typename index_t, typename Filter = no_pivot_filter>
+	template <typename T, typename index_t>
 		requires (!std::is_same_v<T, bool>)
 	void schur_complete(sparse_mat<T, index_t>& mat, size_t k,
 		const std::vector<pivot_t<index_t>>& pivots,
@@ -831,56 +805,39 @@ namespace SparseRREF {
 
 		T* tmpvec = helper.cache_densed_vec;
 		auto& nonzero_c = *helper.nonzero_c;
-		auto& add_list = *helper.add_list;
-		auto& remove_list = *helper.remove_list;
 
-		Filter filter;
 		for (auto [ind, val] : mat[k]) {
 			nonzero_c.insert(ind);
 			tmpvec[ind] = val;
-			filter.add(ind);
 		}
 
 		ulong e_pr;
 		auto pp = F.get_prime();
 		for (auto [r, c] : pivots) {
-			if (filter.absent(c) || !nonzero_c.test(c))
+			if (!nonzero_c.test(c))
 				continue;
 
-			T entry = tmpvec[c];
-			add_list.clear();
-			remove_list.clear();
+			const T entry = tmpvec[c];
 
 			if constexpr (std::is_same_v<T, ulong>) {
 				e_pr = n_mulmod_precomp_shoup(entry, pp);
 			}
 			for (auto [ind, val] : mat[r]) {
-				bool old_c = tmpvec[ind] == 0;
+				auto& x = tmpvec[ind];
+				const bool was_zero = x == 0;
 				if constexpr (std::is_same_v<T, ulong>) {
-					tmpvec[ind] = _nmod_sub(tmpvec[ind],
-						n_mulmod_shoup(entry, val, e_pr, pp), F.mod);
+					x = _nmod_sub(x, n_mulmod_shoup(entry, val, e_pr, pp), F.mod);
 				}
 				else if constexpr (std::is_same_v<T, rat_t>) {
-					tmpvec[ind] -= entry * val;
+					x -= entry * val;
 				}
 				else {
-					tmpvec[ind] = scalar_sub(tmpvec[ind], scalar_mul(entry, val, F), F);
+					x = scalar_sub(x, scalar_mul(entry, val, F), F);
 				}
-				if (tmpvec[ind] == 0) {
-					remove_list.push_back(ind);
-				}
-				else {
-					if (old_c)
-						add_list.push_back(ind);
-				}
-			}
-			for (auto ind : add_list) {
-				nonzero_c.insert(ind);
-				filter.add(ind);
-			}
-			for (auto ind : remove_list) {
-				nonzero_c.erase(ind);
-				filter.remove(ind);
+				if (x == 0)
+					nonzero_c.erase(ind);
+				else if (was_zero)
+					nonzero_c.insert(ind);
 			}
 		}
 
@@ -924,30 +881,80 @@ namespace SparseRREF {
 		nonzero_c.nonzero_and_clear(mat[k].indices);
 	}
 
-	// the buffered strategy: a histogram of the row rejects an absent pivot column with one array read
-	template <typename T, typename index_t, size_t buffer_bit>
-	void schur_complete_buffer(sparse_mat<T, index_t>& mat, size_t k,
-		const std::vector<pivot_t<index_t>>& pivots,
-		const field_t& F, schur_helper<T, index_t>& helper) {
-
-		if constexpr (std::is_same_v<T, bool>) {
-			schur_complete(mat, k, pivots, F, helper); // a bool row has no values to update
-		}
-		else {
-			schur_complete<T, index_t, pivot_histogram<buffer_bit>>(mat, k, pivots, F, helper);
-		}
-	}
-
-	// The strategy for a matrix of this density: once a fair share of the pivot columns is present in a
-	// row the set test is answered by the cache anyway, and below that the histogram of the buffered
-	// strategy rejects most pivot columns without touching the set.
+	// On a miss, return the next pivot position in this row, or SIZE_MAX if none.
+	// Elimination can change the support, so return 0 to recheck the next batch.
 	template <typename T, typename index_t>
-	auto schur_strategy(const double density) {
-		using func_t = void (*)(sparse_mat<T, index_t>&, size_t, const std::vector<pivot_t<index_t>>&,
-			const field_t&, schur_helper<T, index_t>&);
-		if (100 * density > 0.01)
-			return func_t(&schur_complete<T, index_t>);
-		return func_t(&schur_complete_buffer<T, index_t, 10>);
+	size_t schur_complete_sparse(sparse_mat<T, index_t>& mat, size_t r,
+		const std::vector<pivot_t<index_t>>& pivots, const std::vector<size_t>& order,
+		const field_t& F, schur_helper<T, index_t>& helper) {
+		const size_t first = order[pivots.front().c], end = first + pivots.size();
+
+		// Reuse this worker's scratch space for offsets within the batch.
+		auto& row = mat[r];
+		auto& pending = *helper.pending;
+		pending.clear();
+		size_t next = SIZE_MAX;
+		for (auto c : row.index_span()) {
+			const auto p = order[c];
+			if (p >= end)
+				next = std::min(next, p);
+			else if (p >= first)
+				pending.push_back(index_t(p - first));
+		}
+		if (pending.empty())
+			return next;
+
+		// For many hits, one linear scan is cheaper than repeated heap pops.
+		if (pending.size() * std::bit_width(pending.size()) > pivots.size()) {
+			schur_complete(mat, r, pivots, F, helper);
+			return 0;
+		}
+		std::make_heap(pending.begin(), pending.end(), std::greater<>());
+		auto* values = helper.cache_densed_vec;
+		auto& nz = *helper.nonzero_c;
+		for (auto [c, v] : row) {
+			nz.insert(c);
+			values[c] = v;
+		}
+		const auto prime = F.get_prime();
+		while (!pending.empty()) {
+			const size_t p = pending.front();
+			std::pop_heap(pending.begin(), pending.end(), std::greater<>());
+			pending.pop_back();
+			const auto [src, c] = pivots[p];
+			if (!nz.test(c)) // An earlier pivot may have cancelled this entry.
+				continue;
+			const T a = values[c];
+			ulong precomp;
+			if constexpr (std::is_same_v<T, ulong>)
+				precomp = n_mulmod_precomp_shoup(a, prime);
+			for (auto [j, v] : mat[src]) {
+				auto& x = values[j];
+				const bool was_zero = x == 0;
+				if constexpr (std::is_same_v<T, ulong>)
+					x = _nmod_sub(x, n_mulmod_shoup(a, v, precomp, prime), F.mod);
+				else if constexpr (std::is_same_v<T, rat_t>)
+					x -= a * v;
+				else
+					x = scalar_sub(x, scalar_mul(a, v, F), F);
+				if (x == 0)
+					nz.erase(j);
+				else if (was_zero) {
+					nz.insert(j);
+					// Fill-in can activate a later pivot in this same batch.
+					const size_t q = order[j];
+					if (first + p < q && q < end) {
+						pending.push_back(index_t(q - first));
+						std::push_heap(pending.begin(), pending.end(), std::greater<>());
+					}
+				}
+			}
+		}
+		if (row.alloc() < nz.nnz())
+			row.reserve(nz.nnz(), false);
+		row.resize(nz.nnz());
+		nz.nonzero_and_clear(row.indices, values, row.entries);
+		return 0;
 	}
 
 	// In forward pivot order the normalized rows are [U | C] with U unit upper
@@ -1238,86 +1245,6 @@ namespace SparseRREF {
 		return order;
 	}
 
-	struct direct_rref_row {
-		size_t r, next = 0;
-
-		template <typename T, typename index_t>
-		void update(sparse_mat<T, index_t>& mat, const std::vector<size_t>& order,
-			const std::vector<pivot_t<index_t>>& pivots, const field_t& F, schur_helper<T, index_t>& helper) {
-			const size_t first = order[pivots.front().c], end = first + pivots.size();
-			if (next >= end)
-				return;
-
-			// A miss leaves the row unchanged until the next matching pivot.
-			// Reuse this worker's scratch space for offsets within the batch.
-			auto& row = mat[r];
-			auto& pending = *helper.add_list;
-			pending.clear();
-			next = SIZE_MAX;
-			for (auto c : row.index_span()) {
-				const auto p = order[c];
-				if (p >= end)
-					next = std::min(next, p);
-				else if (p >= first)
-					pending.push_back(index_t(p - first));
-			}
-			if (pending.empty())
-				return;
-			next = 0; // The support may change. Recheck it if the row survives.
-
-			// For many hits, one linear scan is cheaper than repeated heap pops.
-			if (pending.size() * std::bit_width(pending.size()) > pivots.size()) {
-				schur_complete(mat, r, pivots, F, helper);
-				return;
-			}
-			std::make_heap(pending.begin(), pending.end(), std::greater<>());
-			auto* values = helper.cache_densed_vec;
-			auto& nz = *helper.nonzero_c;
-			for (auto [c, v] : row) {
-				nz.insert(c);
-				values[c] = v;
-			}
-			const auto prime = F.get_prime();
-			while (!pending.empty()) {
-				const size_t p = pending.front();
-				std::pop_heap(pending.begin(), pending.end(), std::greater<>());
-				pending.pop_back();
-				const auto [src, c] = pivots[p];
-				if (!nz.test(c)) // An earlier pivot may have cancelled this entry.
-					continue;
-				const T a = values[c];
-				ulong precomp;
-				if constexpr (std::is_same_v<T, ulong>)
-					precomp = n_mulmod_precomp_shoup(a, prime);
-				for (auto [j, v] : mat[src]) {
-					auto& x = values[j];
-					const bool was_zero = x == 0;
-					if constexpr (std::is_same_v<T, ulong>)
-						x = _nmod_sub(x, n_mulmod_shoup(a, v, precomp, prime), F.mod);
-					else if constexpr (std::is_same_v<T, rat_t>)
-						x -= a * v;
-					else
-						x = scalar_sub(x, scalar_mul(a, v, F), F);
-					if (x == 0)
-						nz.erase(j);
-					else if (was_zero) {
-						nz.insert(j);
-						// Fill-in can activate a later pivot in this same batch.
-						const size_t q = order[j];
-						if (first + p < q && q < end) {
-							pending.push_back(index_t(q - first));
-							std::push_heap(pending.begin(), pending.end(), std::greater<>());
-						}
-					}
-				}
-			}
-			if (row.alloc() < nz.nnz())
-				row.reserve(nz.nnz(), false);
-			row.resize(nz.nnz());
-			nz.nonzero_and_clear(row.indices, values, row.entries);
-		}
-	};
-
 	template <typename T, typename index_t>
 	std::vector<pivot_t<index_t>> sparse_mat_direct_rref_part_impl(sparse_mat<T, index_t>& mat,
 		std::span<const std::vector<pivot_t<index_t>>> sub_pivots,
@@ -1334,31 +1261,32 @@ namespace SparseRREF {
 		for (const auto& p : sub_pivots)
 			combined_pivots.insert(combined_pivots.end(), p.begin(), p.end());
 
-		std::vector<direct_rref_row> leftrows;
-		leftrows.reserve(combined_pivots.size());
-		for (auto p = combined_pivots.rbegin(); p != combined_pivots.rend(); ++p)
-			leftrows.push_back({ size_t(p->r) });
+		std::vector<size_t> next(combined_pivots.size());
+		size_t first = 0;
 
 		for (const auto& pivs : sub_pivots) {
 			if (pivs.size() == 0)
 				continue;
 
 			normalize_pivots(mat, pivs, F, pool);
-			leftrows.resize(leftrows.size() - pivs.size());
+			first += pivs.size();
 			pool.wait();
 			if (opt->abort)
 				return {};
 
-			// upper solver
-			pool.detach_blocks<size_t>(0, leftrows.size(), [&](const size_t s, const size_t e) {
+			// The group may start partway through the global pivot order.
+			const size_t end = order[pivs.back().c] + 1;
+			const size_t remaining = combined_pivots.size() - first;
+			pool.detach_blocks<size_t>(first, combined_pivots.size(), [&](const size_t s, const size_t e) {
 				auto id = SparseRREF::thread_id();
 				schur_helper<T, index_t> helper(g_helper, id);
 				for (size_t j = s; j < e; j++) {
-					leftrows[j].update(mat, order, pivs, F, helper);
 					if (opt->abort)
 						return;
+					if (next[j] < end)
+						next[j] = schur_complete_sparse(mat, combined_pivots[j].r, pivs, order, F, helper);
 				}
-				}, ((leftrows.size() < 20 * nthreads) ? 0 : leftrows.size() / 10));
+				}, remaining < 20 * nthreads ? 0 : remaining / 10);
 
 			pool.wait();
 			if (opt->abort)
@@ -1418,14 +1346,15 @@ namespace SparseRREF {
 			return;
 
 		const auto order = direct_pivot_order(mat.ncol, pivots);
-		std::vector<direct_rref_row> leftrows;
+		std::vector<index_t> leftrows;
 		leftrows.reserve(total_rank - rank);
 		for (size_t i = pivots.size(); i-- > 1;)
 			for (auto p : std::views::reverse(pivots[i]))
-				leftrows.push_back({ size_t(p.r) });
+				leftrows.push_back(p.r);
+		std::vector<size_t> next(leftrows.size());
 
 		pool.detach_loop(0, leftrows.size(), [&](size_t i) {
-			auto& row = mat[leftrows[i].r];
+			auto& row = mat[leftrows[i]];
 			if (rank)
 				for (auto [c, v] : row)
 					if (order[c] < rank)
@@ -1472,7 +1401,8 @@ namespace SparseRREF {
 				for (size_t j = s; j < e; j++) {
 					if (opt->abort)
 						return;
-					leftrows[j].update(mat, order, used_pivots, F, helper);
+					if (next[j] < rank)
+						next[j] = schur_complete_sparse(mat, leftrows[j], used_pivots, order, F, helper);
 				}
 				if (opt->verbose)
 					done.fetch_add(e - s, std::memory_order_relaxed);
@@ -1512,12 +1442,10 @@ namespace SparseRREF {
 
 		pool.wait();
 
-		const auto initial_nnz = mat.nnz();
-		const double density = double(initial_nnz) / (mat.nrow * mat.ncol);
-		const auto schur_complete_func = schur_strategy<T, index_t>(density);
-
 		if (opt->abort)
 			return pivots;
+
+		const auto initial_nnz = opt->verbose ? mat.nnz() : 0;
 
 		// The first batch is reserved for singleton pivots.
 		pivots.emplace_back();
@@ -1609,9 +1537,9 @@ namespace SparseRREF {
 					const auto r = leftrows[i];
 					// Scan the shorter side. The heap follows new hits caused by fill-in.
 					if (mat[r].nnz() < n_pivots.size())
-						direct_rref_row{ r }.update(mat, order, n_pivots, F, helper);
+						schur_complete_sparse(mat, r, n_pivots, order, F, helper);
 					else
-						schur_complete_func(mat, r, n_pivots, F, helper);
+						schur_complete(mat, r, n_pivots, F, helper);
 				}
 				if (opt->verbose)
 					done.fetch_add(e - s, std::memory_order_relaxed);
