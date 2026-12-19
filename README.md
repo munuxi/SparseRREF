@@ -21,9 +21,9 @@ The code mainly depends on [FLINT](https://flintlib.org/) to support arithmetic,
 
 ### What to compute?
 
-The default is mutual search (`--method 3`). For a sparse matrix $M$, this computes its RREF $\Lambda$ up to row and column permutations. The matrix stays in its original row and column order. The pivots, a list of (row, col) pairs, specify the permutations. In pivot order, $\Lambda[\text{rows in pivots},\text{cols in pivots}]$ is the identity matrix after back substitution and upper triangular with `--no-backward-substitution`.
+The default is mutual search (`--method 0`). For a sparse matrix $M$, this computes its RREF $\Lambda$ up to row and column permutations. The matrix stays in its original row and column order. The pivots, a list of (row, col) pairs, specify the permutations. In pivot order, $\Lambda[\text{rows in pivots},\text{cols in pivots}]$ is the identity matrix after back substitution and upper triangular with `--no-backward-substitution`.
 
-Methods 0, 2 and 3 may choose different bases of the column space. The pivot list, reduced matrix and kernel basis can therefore change with the method. Use `--method 0` for the previous default (right and left search). Method 2 starts with method 0 and switches to method 1 when a batch contains fewer pivots than the number of columns divided by 100 (integer division).
+In mutual search, each eligible column chooses the shortest active row containing it. Each row chooses the eligible column with the fewest nonzeros, counting both active rows and earlier pivot rows that will participate in back substitution. Each batch contains only pairs that choose each other. Row ties use the row index. Column ties use the column weight and then the column index. Negative weights exclude a column from pivot selection.
 
 With `--method 1` and the default column weights, the pivot columns are the **leftmost** independent ones. This gives the standard RREF up to row permutation. In the C++ API, custom weights order eligible columns by weight, then column index. Negative weights exclude columns from pivot selection.
 
@@ -35,7 +35,9 @@ $$
 
 Each term in the sum estimates the work triggered by another pivot in the same batch. Ties favor shorter rows, then smaller row indices. Elimination proceeds from left to right within the batch.
 
-With `--method 3`, each eligible column chooses the shortest active row containing it. Each row chooses the eligible column with the fewest nonzeros, counting both active rows and earlier pivot rows that will participate in back substitution. Each batch contains only pairs that choose each other. Row ties use the row index. Column ties use the column weight and then the column index. Negative weights exclude a column from pivot selection.
+The two methods can choose different bases of the column space, so their pivot lists, reduced matrices and kernel bases may differ.
+
+When upgrading from v0.5.0 to v0.5.1, replace `--method 3` with `--method 0` or omit the option for mutual search. Method 1 is unchanged. The former right and left search (0) and hybrid search (2) have been removed.
 
 ### How to compile the code
 
@@ -71,7 +73,7 @@ Usage: SparseRREF [--help] [--version] [--output VAR]
                   [--no-backward-substitution]
                   input_file
 
-(exact) Sparse Reduced Row Echelon Form v0.5.0
+(exact) Sparse Reduced Row Echelon Form v0.5.1
 
 Positional arguments:
   input_file                       input file in the Matrix Market exchange formats (MTX),
@@ -83,10 +85,8 @@ Optional arguments:
   -o, --output                     output file in MTX format, or WXF when the input is WXF [default: "<input_file>.rref"]
   -k, --kernel                     output the kernel (null vectors)
   -m, --method                     method of RREF:
-                                   0: right and left search (permuted)
-                                   1: right search with recursive row costs (standard RREF up to row permutation)
-                                   2: hybrid of methods 0 and 1 (permuted)
-                                   3: mutual search using full column nnz (permuted) [default: 3]
+                                   0: mutual search using full column nnz (permuted)
+                                   1: right search with recursive row costs (standard RREF up to row permutation) [default: 0]
   -op, --output-pivots             output pivots
   -F, --field                      QQ: rational field
                                    Zp or Fp: Z/p for a prime p [default: "QQ"]
@@ -146,7 +146,7 @@ WXF has its own entry points in the header-only library, `sparse_mat_read_wxf` a
 
 #### Mathematica API
 
-The Mathematica package [SparseRREF.wl](SparseRREF.wl) calls the functions exported in [sprreflink.cpp](sprreflink.cpp). The default is `"Method" -> "Mutual"` (3). Use `"RightAndLeft"` (0) for the previous default, `"Right"` (1) for standard RREF up to row permutation, or `"Hybrid"` (2) for hybrid search.
+The Mathematica package [SparseRREF.wl](SparseRREF.wl) calls the functions exported in [sprreflink.cpp](sprreflink.cpp). The default is `"Method" -> "Mutual"` (0). Use `"Method" -> "Right"` (1) for standard RREF up to row permutation.
 
 Example usage:
 ```mathematica
@@ -173,7 +173,7 @@ SparseRREFLog[] (* every line, not only the last one shown in the cell *)
 (* integers mod p *)
 mat = SparseArray @ { {10, 0, 20}, {30, 40, 50} };
 p = 7;
-{rref, kernel} = SparseRREF[mat, Modulus -> p, "OutputMode" -> "RREF,Kernel", "Method" -> "Hybrid", "Threads" -> 0];
+{rref, kernel} = SparseRREF[mat, Modulus -> p, "OutputMode" -> "RREF,Kernel", "Method" -> "Mutual", "Threads" -> 0];
 
 (* the standard RREF: with the default weights the right search takes the leftmost columns *)
 rref = SparseRREF[mat, Modulus -> p, "Method" -> "Right"];
@@ -194,7 +194,7 @@ We compare it with [Spasm](https://github.com/cbouilla/spasm). Platform and Conf
 	OS: Arch Linux x86-64
 	Compiler: gcc version 16.2.1 20260810 (GCC)
 	FLINT: v3.6.0
-	SparseRREF: v0.4.2 (default method 0) and v0.5.0 (default method 3)
+	SparseRREF: v0.4.2 (right and left search) and v0.5.0 (mutual search)
 	Prime number: 1073741827 ~ 2^30
 	Configuration: 
 	  - Spasm: Default configuration for Spasm, first spasm_echelonize and then spasm_rref

@@ -17,11 +17,12 @@ namespace SparseRREF {
 	// first look for rows with only one nonzero value and eliminate them
 	// we assume that mat is canonical, i.e. each index is sorted
 	// and the result is also canonical
+	// donelist accumulates pivots across rounds. Previously eliminated columns
+	// cannot reappear in collist, which only tracks this round's columns.
 	template <typename T, typename index_t>
 	size_t eliminate_row_with_one_nnz(sparse_mat_subview<T, index_t> mat, std::vector<index_t>& donelist,
 		rref_option_t opt) {
 		auto localcounter = 0;
-		std::unordered_map<size_t, index_t> pivlist;
 		bit_array collist(mat.ncol());
 		for (size_t a = 0; a < mat.nrow(); a++) {
 			size_t i = mat(a);
@@ -30,14 +31,14 @@ namespace SparseRREF {
 			const auto& row = mat[a];
 			if (row.nnz() == 1) {
 				const auto col = row(0);
-				// a column of negative weight is never a pivot column (see pivots_search);
+				// a column of negative weight is never a pivot column;
 				// using it here and discarding the pivot afterwards left a row that the
 				// rational reconstruction could not agree on across primes
 				if (opt->col_weight(col) < 0)
 					continue;
 				if (!collist[col]) {
 					localcounter++;
-					pivlist[i] = col;
+					donelist[i] = col;
 					collist.insert(col);
 				}
 			}
@@ -51,7 +52,7 @@ namespace SparseRREF {
 			auto row = mat(i);
 			for (auto [col, val] : mat[i]) {
 				if (collist[col]) {
-					if (pivlist.contains(row) && pivlist[row] == col)
+					if (donelist[row] == col)
 						val = 1;
 					else {
 						val = 0;
@@ -64,9 +65,6 @@ namespace SparseRREF {
 			}
 			});
 
-		for (auto [a, b] : pivlist)
-			donelist[a] = b;
-
 		opt->pool.wait();
 
 		return localcounter;
@@ -76,7 +74,6 @@ namespace SparseRREF {
 	size_t eliminate_row_with_one_nnz(sparse_mat_subview<bool, index_t> mat, std::vector<index_t>& donelist,
 		rref_option_t opt) {
 		auto localcounter = 0;
-		std::unordered_map<size_t, index_t> pivlist;
 		bit_array collist(mat.ncol());
 		for (size_t a = 0; a < mat.nrow(); a++) {
 			size_t i = mat(a);
@@ -85,14 +82,14 @@ namespace SparseRREF {
 			const auto& row = mat[a];
 			if (row.nnz() == 1) {
 				const auto col = row(0);
-				// a column of negative weight is never a pivot column (see pivots_search);
+				// a column of negative weight is never a pivot column;
 				// using it here and discarding the pivot afterwards left a row that the
 				// rational reconstruction could not agree on across primes
 				if (opt->col_weight(col) < 0)
 					continue;
 				if (!collist[col]) {
 					localcounter++;
-					pivlist[i] = col;
+					donelist[i] = col;
 					collist.insert(col);
 				}
 			}
@@ -107,11 +104,10 @@ namespace SparseRREF {
 			auto row = mat(i);
 			bool is_changed = false;
 			for (size_t j = 0; j < mat[i].nnz(); j++) {
-				if (collist[mat[i](j)]) {
-					if (!(pivlist.contains(row) && pivlist[row] == mat[i](j))) {
-						mat[i](j) = sv; // mark as deleted
-						is_changed = true;
-					}
+				const auto col = mat[i](j);
+				if (collist[col] && donelist[row] != col) {
+					mat[i](j) = sv; // mark as deleted
+					is_changed = true;
 				}
 			}
 			if (is_changed) {
@@ -126,9 +122,6 @@ namespace SparseRREF {
 				mat[i].resize(new_nnz);
 			}
 			});
-
-		for (auto [a, b] : pivlist)
-			donelist[a] = b;
 
 		opt->pool.wait();
 
@@ -151,8 +144,7 @@ namespace SparseRREF {
 
 		size_t ndir = mat.ncol();
 
-		size_t oldnnz = mat.nnz();
-		int bitlen_nnz = num_digits(oldnnz) + 1;
+		int bitlen_nnz = verbose ? num_digits(mat.nnz()) + 1 : 0;
 		int bitlen_ndir = num_digits(ndir);
 
 		// if the number of newly eliminated rows is less than 
@@ -161,7 +153,7 @@ namespace SparseRREF {
 			localcounter = eliminate_row_with_one_nnz(mat, donelist, opt);
 			count += localcounter;
 			if (verbose) {
-				oldnnz = mat.nnz();
+				const auto oldnnz = mat.nnz();
 				progress(opt, "Col")
 					.add("%*zu/%zu", bitlen_ndir, count, ndir)
 					.add("  rank: %*zu", bitlen_ndir, count)
@@ -181,117 +173,6 @@ namespace SparseRREF {
 	size_t eliminate_row_with_one_nnz_rec(sparse_mat<T, index_t>& mat, std::vector<index_t>& donelist,
 		rref_option_t opt, int max_depth = 1024) {
 		return eliminate_row_with_one_nnz_rec(sparse_mat_subview<T, index_t>(mat), donelist, opt, max_depth);
-	}
-
-	// first choose the pivot with minimal col_weight
-	// if the col_weight is negative, we do not choose it
-	template <typename T, typename index_t>
-	std::vector<pivot_t<index_t>> pivots_search(
-		const sparse_mat<T, index_t>& mat, const std::vector<sparse_mat<bool, index_t>>& tranmat_vec,
-		const std::vector<size_t>& leftrows, const std::vector<index_t>& leftcols,
-		const std::function<int64_t(int64_t)>& col_weight = [](int64_t i) { return i; }) {
-
-		std::deque<pivot_t<index_t>> pivots;
-		// holds the used rows in the left look and the used columns in the right look
-		bit_array dict(std::max((size_t)mat.nrow, (size_t)mat.ncol) + 1);
-
-		// col_weight is a pure function of the column index and is queried for nearly
-		// every scanned element below, so evaluate it once per column
-		std::vector<int64_t> col_w(mat.ncol);
-		for (index_t i = 0; i < mat.ncol; i++)
-			col_w[i] = col_weight(i);
-
-		std::vector<size_t> tranmat_nnz(mat.ncol, 0);
-		for (auto& tranmat : tranmat_vec) {
-			for (index_t col = 0; col < tranmat.nrow; col++) {
-				tranmat_nnz[col] += tranmat[col].nnz();
-			}
-		}
-
-		// leftlook first
-		for (auto col : leftcols) {
-			if (tranmat_nnz[col] == 0)
-				continue;
-			// negative weight means that we do not want to select this column
-			if (col_w[col] < 0)
-				continue;
-
-			index_t row = 0;
-			size_t mnnz = SIZE_MAX;
-			bool flag = true;
-
-			for (auto& tranmat : tranmat_vec) {
-				for (auto r : tranmat[col].index_span()) {
-					flag = !dict.test(r);
-					if (!flag)
-						break;
-					size_t newnnz = mat[r].nnz();
-					if (newnnz < mnnz) {
-						row = r;
-						mnnz = newnnz;
-					}
-					// make the result stable
-					else if (newnnz == mnnz) {
-						if (r < row)
-							row = r;
-					}
-				}
-				if (!flag)
-					break;
-			}
-			if (!flag)
-				continue;
-			if (mnnz != SIZE_MAX) {
-				pivots.emplace_front(row, col);
-				dict.insert(row);
-			}
-		}
-
-		// rightlook then
-		dict.clear();
-
-		for (auto [r, c] : pivots)
-			dict.insert(c);
-
-		for (auto row : leftrows) {
-			index_t col = 0;
-			size_t mnnz = SIZE_MAX;
-			int64_t wcol = 0;
-			bool flag = true;
-
-			for (auto c : mat[row].index_span()) {
-				int64_t wc = col_w[c];
-				// negative weight means that we do not want to select this column
-				if (wc < 0)
-					continue;
-				flag = !dict.test(c);
-				if (!flag)
-					break;
-				if (tranmat_nnz[c] < mnnz) {
-					mnnz = tranmat_nnz[c];
-					col = c;
-					wcol = wc;
-				}
-				// make the result stable
-				else if (tranmat_nnz[c] == mnnz) {
-					if (wc < wcol) {
-						col = c;
-						wcol = wc;
-					}
-					else if (wc == wcol && c < col)
-						col = c;
-				}
-			}
-			if (!flag)
-				continue;
-			if (mnnz != SIZE_MAX) {
-				pivots.emplace_back(row, col);
-				dict.insert(col);
-			}
-		}
-
-		std::vector<pivot_t<index_t>> result(pivots.begin(), pivots.end());
-		return result;
 	}
 
 	// Right search (RW). Keep the greedy column set, then choose a representative
@@ -380,8 +261,7 @@ namespace SparseRREF {
 		return pivots;
 	}
 
-	// Method 3 keeps the contribution of earlier pivot rows to each column.
-	// Those rows leave the transpose but will participate in back substitution.
+	// Count earlier pivot rows too, since they will participate in back substitution.
 	struct mutual_pivot_column {
 		int64_t weight = 0;
 		size_t frozen_nnz = 0;
@@ -389,16 +269,57 @@ namespace SparseRREF {
 		size_t owner = SIZE_MAX;
 	};
 
+	// A worker only needs a count and the minimum (row length, row index) per column.
+	template <typename index_t>
+	struct mutual_column_summary {
+		using count_t = std::conditional_t<(sizeof(index_t) <= 4), uint32_t, size_t>;
+		count_t nnz = 0;
+		std::pair<count_t, index_t> best{ std::numeric_limits<count_t>::max(), std::numeric_limits<index_t>::max() };
+	};
+
 	template <typename T, typename index_t>
 	std::vector<pivot_t<index_t>> pivots_search_mutual(
-		const sparse_mat<T, index_t>& mat, const std::vector<sparse_mat<bool, index_t>>& tranmat_vec,
-		const std::vector<index_t>& leftcols, std::vector<mutual_pivot_column>& columns, thread_pool& pool) {
+		const sparse_mat<T, index_t>& mat, const std::vector<size_t>& leftrows,
+		const std::vector<index_t>& leftcols, std::vector<mutual_pivot_column>& columns,
+		std::vector<std::vector<mutual_column_summary<index_t>>>& partial, thread_pool& pool) {
 
-		for (auto c : leftcols) {
-			columns[c].nnz = columns[c].frozen_nnz;
-			for (const auto& part : tranmat_vec)
-				columns[c].nnz += part[c].nnz();
-		}
+		if (leftrows.empty() || leftcols.empty())
+			return {};
+
+		using count_t = typename mutual_column_summary<index_t>::count_t;
+		pool.detach_blocks<size_t>(0, leftrows.size(), [&](size_t start, size_t end) {
+			auto& local = partial[thread_id()];
+			for (size_t i = start; i < end; ++i) {
+				const auto r = leftrows[i];
+				const auto& row = mat[r];
+				const std::pair candidate{ count_t(row.nnz()), index_t(r) };
+				for (auto c : row.index_span()) {
+					auto& entry = local[c];
+					++entry.nnz;
+					entry.best = std::min(entry.best, candidate);
+				}
+			}
+			}, pool.get_thread_count() * 4);
+		pool.wait();
+
+		// Finish all column counts before comparing the columns of any candidate row.
+		pool.detach_blocks<size_t>(0, leftcols.size(), [&](size_t start, size_t end) {
+			for (size_t i = start; i < end; ++i) {
+				const auto c = leftcols[i];
+				mutual_column_summary<index_t> active;
+				for (auto& local : partial) {
+					auto& entry = local[c];
+					active.nnz += entry.nnz;
+					active.best = std::min(active.best, entry.best);
+					entry = {};
+				}
+				auto& col = columns[c];
+				col.nnz = col.frozen_nnz + active.nnz;
+				col.owner = col.weight >= 0 && active.nnz ? size_t(active.best.second) : SIZE_MAX;
+			}
+			});
+		pool.wait();
+
 		auto priority = [&](index_t c) {
 			return std::tuple{ columns[c].nnz, columns[c].weight, c };
 		};
@@ -409,21 +330,15 @@ namespace SparseRREF {
 			for (size_t i = start; i < end; ++i) {
 				const auto c = leftcols[i];
 				auto& col = columns[c];
-				col.owner = SIZE_MAX;
-				if (col.weight < 0 || col.nnz == col.frozen_nnz)
+				const auto row = col.owner;
+				if (row == SIZE_MAX)
 					continue;
-				std::pair<size_t, size_t> best{ SIZE_MAX, SIZE_MAX };
-				for (const auto& part : tranmat_vec)
-					for (auto r : part[c].index_span())
-						best = std::min(best, std::pair{ mat[r].nnz(), size_t(r) });
-
-				const auto row = best.second;
 				const auto key = priority(c);
 				auto preferred = [&](index_t j) {
 					return columns[j].weight >= 0 && priority(j) < key;
 				};
-				if (std::ranges::none_of(mat[row].index_span(), preferred))
-					col.owner = row;
+				if (std::ranges::any_of(mat[row].index_span(), preferred))
+					col.owner = SIZE_MAX;
 			}
 			}, 64);
 		pool.wait();
@@ -684,7 +599,7 @@ namespace SparseRREF {
 		std::vector<std::vector<pivot_t<index_t>>>& pivots,
 		const field_t& F, rref_option_t opt, int ordering) {
 		std::vector<pivot_t<index_t>> n_pivots;
-		for (auto p : pivots)
+		for (const auto& p : pivots)
 			n_pivots.insert(n_pivots.end(), p.begin(), p.end());
 		triangular_solver(mat, n_pivots, F, opt, ordering);
 	}
@@ -1242,6 +1157,44 @@ namespace SparseRREF {
 		triangular_solver_2(mat, n_pivots, F, opt);
 	}
 
+	// The caller can remove pivot rows while normalization runs, then waits
+	// before reading the normalized rows. The batch stays alive until then.
+	template <typename T, typename index_t>
+	void normalize_pivots(sparse_mat<T, index_t>& mat, const std::vector<pivot_t<index_t>>& pivots,
+		const field_t& F, thread_pool& pool) {
+		pool.detach_loop(0, pivots.size(), [&](size_t i) {
+			const auto [r, c] = pivots[i];
+			const auto scalar = scalar_inv(*mat.find(r, c), F);
+			sparse_vec_rescale(mat[r], scalar, F);
+			mat[r].reserve(mat[r].nnz());
+			});
+	}
+
+	// While workers are changing rows, only the completed row count is safe to
+	// sample. The caller reports matrix statistics after the pool has stopped.
+	inline void wait_for_rref_rows(rref_option_t opt, const std::atomic<size_t>& done,
+		size_t rows, size_t rank) {
+		auto& pool = opt->pool;
+		if (!opt->verbose) {
+			pool.wait();
+			return;
+		}
+		const size_t step = opt->print_step > 0 ? size_t(opt->print_step) : 1;
+		size_t last = 0;
+		while (!pool.wait_for(progress_poll_interval)) {
+			if (opt->abort) {
+				pool.purge();
+				pool.wait();
+				return;
+			}
+			const size_t current = done.load(std::memory_order_relaxed);
+			if (current - last >= step) {
+				progress(opt, "Row").add("%zu/%zu  rank: %zu", current, rows, rank);
+				last = current;
+			}
+		}
+	}
+
 	// Each batch, including a group of consecutive batches, is a contiguous
 	// interval in this order. Nonpivot columns follow every interval.
 	template <typename index_t>
@@ -1359,17 +1312,11 @@ namespace SparseRREF {
 			if (pivs.size() == 0)
 				continue;
 
-			// rescale the pivots
-			pool.detach_loop(0, pivs.size(), [&](size_t j) {
-				auto [r, c] = pivs[j];
-				T scalar = scalar_inv(*mat.find(r, c), F);
-				sparse_vec_rescale(mat[r], scalar, F);
-				mat[r].reserve(mat[r].nnz());
-				});
-
-			// remove the used rows
+			normalize_pivots(mat, pivs, F, pool);
 			leftrows.resize(leftrows.size() - pivs.size());
 			pool.wait();
+			if (opt->abort)
+				return {};
 
 			// upper solver
 			pool.detach_blocks<size_t>(0, leftrows.size(), [&](const size_t s, const size_t e) {
@@ -1383,6 +1330,8 @@ namespace SparseRREF {
 				}, ((leftrows.size() < 20 * nthreads) ? 0 : leftrows.size() / 10));
 
 			pool.wait();
+			if (opt->abort)
+				return {};
 		}
 
 		return combined_pivots;
@@ -1398,139 +1347,120 @@ namespace SparseRREF {
 			direct_pivot_order(mat.ncol, sub_pivots));
 	}
 
-	// if already know the pivots, we can directly do the rref
-	// if the pivots are of submatrix, it is dangerous to set clear_zero_row to true
+	template <typename T, typename index_t>
+	void clear_nonpivot_rows(sparse_mat<T, index_t>& mat,
+		const std::vector<std::vector<pivot_t<index_t>>>& pivots) {
+		bit_array used(mat.nrow);
+		for (const auto& batch : pivots)
+			for (auto p : batch)
+				used.insert(p.r);
+		for (size_t i = 0; i < mat.nrow; ++i)
+			if (!used[i])
+				mat[i].clear();
+	}
+
+	// Pass clear_zero_row = false to leave rows outside the pivot schedule intact.
 	template <typename T, typename index_t>
 	void sparse_mat_direct_rref(sparse_mat<T, index_t>& mat,
 		const std::vector<std::vector<pivot_t<index_t>>>& pivots,
 		const field_t& F, rref_option_t opt, const bool clear_zero_row = true) {
+		if (pivots.empty() || opt->abort)
+			return;
 		auto& pool = opt->pool;
-		constexpr index_t sv = index_sval<index_t>();
-
-		// first set rows not in pivots to zero
-		std::vector<index_t> rowset(mat.nrow, sv);
 		size_t total_rank = 0;
-		for (const auto& p : pivots) {
+		for (const auto& p : pivots)
 			total_rank += p.size();
-			for (auto [r, c] : p)
-				rowset[r] = c;
-		}
-		if (clear_zero_row) {
-			// clear the rows not in pivots
-			for (size_t i = 0; i < mat.nrow; i++)
-				if (rowset[i] == sv)
-					mat[i].clear();
-		}
-		else {
-			std::fill(rowset.begin(), rowset.end(), 0);
-		}
+		if (clear_zero_row)
+			clear_nonpivot_rows(mat, pivots);
 
-		for (auto [r, c] : pivots[0]) {
-			mat[r].zero();
-			mat[r].push_back(c, 1);
+		// Batch zero contains the unit rows from all singleton rounds.
+		// Searching again could select a different row in the same column.
+		size_t rank = pivots.front().size();
+		for (auto [r, c] : pivots.front()) {
+			auto& row = mat[r];
+			row.reserve(1);
+			row.resize(1);
+			row(0) = c;
+			row[0] = 1;
 		}
-
-		for (size_t i = 0; i < mat.nrow; i++) {
-			mat[i].compress();
-		}
-
-		if (opt->eliminate_one_nnz) {
-			std::vector<index_t> donelist(mat.nrow, sv);
-			eliminate_row_with_one_nnz(mat, donelist, opt);
-		}
-
-		// then do the elimination parallelly
-		auto nthreads = pool.get_thread_count();
-		schur_helper_buffer<T, index_t> g_helper(nthreads, mat.ncol);
-
-		size_t rank = pivots[0].size();
+		if (rank == total_rank)
+			return;
 
 		const auto order = direct_pivot_order(mat.ncol, pivots);
 		std::vector<direct_rref_row> leftrows;
-		leftrows.reserve(total_rank);
-		for (auto rp = pivots.rbegin(); rp != pivots.rend(); rp++) {
-			for (auto p = rp->rbegin(); p != rp->rend(); p++) {
-				leftrows.push_back({ size_t(p->r) });
-			}
-		}
-		leftrows.resize(leftrows.size() - pivots[0].size());
-		
-		int bitlen_nrow = num_digits(total_rank);
-		int bitlen_nnz = num_digits(mat.nnz()) + 1;
+		leftrows.reserve(total_rank - rank);
+		for (size_t i = pivots.size(); i-- > 1;)
+			for (auto p : std::views::reverse(pivots[i]))
+				leftrows.push_back({ size_t(p.r) });
 
-		std::vector<pivot_t<index_t>> used_pivots;
+		pool.detach_loop(0, leftrows.size(), [&](size_t i) {
+			auto& row = mat[leftrows[i].r];
+			if (rank)
+				for (auto [c, v] : row)
+					if (order[c] < rank)
+						v = 0;
+			row.compress();
+			});
+		pool.wait();
+		if (opt->abort)
+			return;
+
+		const auto nthreads = pool.get_thread_count();
+		schur_helper_buffer<T, index_t> g_helper(nthreads, mat.ncol);
+		const size_t printstep = opt->print_step > 0 ? size_t(opt->print_step) : 1;
+		size_t last = rank;
+		auto start = clocknow();
+
 		for (size_t i = 1; i < pivots.size(); i++) {
 			if (pivots[i].size() == 0)
 				continue;
 
-			used_pivots.clear();
+			std::vector<pivot_t<index_t>> combined;
 			const size_t first = i;
-			if (pivots[i].size() < 512) {
+			if (pivots[i].size() < 512 && i + 1 < pivots.size()) {
 				size_t trank = pivots[i].size();
 				while (i + 1 < pivots.size() && trank <= 4096)
 					trank += pivots[++i].size();
 				auto group = std::span(pivots).subspan(first, i - first + 1);
-				used_pivots = sparse_mat_direct_rref_part_impl(mat, group, F, opt, g_helper, order);
+				combined = sparse_mat_direct_rref_part_impl(mat, group, F, opt, g_helper, order);
+				if (opt->abort)
+					return;
 			}
-
-			if (used_pivots.size() == 0) {
-				used_pivots = pivots[i];
-				// rescale the pivots
-				pool.detach_loop(0, used_pivots.size(), [&](size_t j) {
-					auto [r, c] = used_pivots[j];
-					T scalar = scalar_inv(*mat.find(r, c), F);
-					sparse_vec_rescale(mat[r], scalar, F);
-					mat[r].reserve(mat[r].nnz());
-					});
+			else {
+				normalize_pivots(mat, pivots[i], F, pool);
 				pool.wait();
+				if (opt->abort)
+					return;
 			}
 
+			const auto& used_pivots = combined.empty() ? pivots[i] : combined;
 			leftrows.resize(leftrows.size() - used_pivots.size());
-			if (leftrows.size() == 0) // done
-				break;
-
-			// upper solver
-			// TODO: check mode
-			std::atomic<size_t> cc = 0;
-			size_t old_cc = cc.load(std::memory_order_relaxed);
+			rank += used_pivots.size();
+			std::atomic<size_t> done = 0;
 			pool.detach_blocks<size_t>(0, leftrows.size(), [&](const size_t s, const size_t e) {
 				auto id = SparseRREF::thread_id();
 				schur_helper<T, index_t> helper(g_helper, id);
 				for (size_t j = s; j < e; j++) {
-					leftrows[j].update(mat, order, used_pivots, F, helper);
-					cc++;
 					if (opt->abort)
 						return;
+					leftrows[j].update(mat, order, used_pivots, F, helper);
 				}
+				if (opt->verbose)
+					done.fetch_add(e - s, std::memory_order_relaxed);
 				}, ((leftrows.size() < 20 * nthreads) ? 0 : leftrows.size() / 10));
 
-			if (opt->verbose) {
-				auto cn = clocknow();
-				const size_t printstep = opt->print_step > 0 ? (size_t)opt->print_step : 1;
-				while (cc.load(std::memory_order_relaxed) < leftrows.size()) {
-					if (opt->abort) {
-						pool.purge();
-						pool.wait(); // the running tasks capture this frame's locals
-						return;
-					}
-					const size_t cur_cc = cc.load(std::memory_order_relaxed);
-					if (cur_cc - old_cc > printstep) {
-						auto now_nnz = mat.nnz();
-						progress(opt, "Row")
-							.add("%*zu/%zu", bitlen_nrow, (size_t)std::floor(rank + (cur_cc * 1.0 / leftrows.size()) * used_pivots.size()), total_rank)
-							.add("  nnz: %*zu", bitlen_nnz, now_nnz)
-							.add("  alloc: %zu", mat.alloc())
-							.add("  speed: %g row/s", rate_per_second((((cur_cc - old_cc) * 1.0 / leftrows.size()) * used_pivots.size()), usedtime(cn, clocknow())))
-							.add("          ");
-						old_cc = cur_cc;
-						cn = clocknow();
-					}
-					// block until the pool makes progress instead of spinning
-					pool.wait_for(progress_poll_interval);
-				}
+			wait_for_rref_rows(opt, done, leftrows.size(), rank);
+			if (opt->abort)
+				return;
+			if (opt->verbose && (rank - last >= printstep || rank == total_rank)) {
+				const auto end = clocknow();
+				progress(opt, "Row")
+					.add("%zu/%zu", rank, total_rank)
+					.add("  nnz: %zu  alloc: %zu", mat.nnz(), mat.alloc())
+					.add("  speed: %g row/s", rate_per_second(rank - last, usedtime(start, end)));
+				last = rank;
+				start = end;
 			}
-			pool.wait();
-			rank += used_pivots.size();
 		}
 		if (opt->verbose) {
 			progress_end(opt);
@@ -1543,8 +1473,12 @@ namespace SparseRREF {
 	template <typename T, typename index_t>
 	std::vector<std::vector<pivot_t<index_t>>>
 		sparse_mat_rref_forward(sparse_mat_subview<T, index_t> submat, const field_t& F, rref_option_t opt) {
-		// first canonicalize, sort and compress the matrix
-
+		if (!valid_rref_method(opt->method)) {
+			report_error("sparse_mat_rref_forward: method must be 0 or 1");
+			opt->abort = true;
+			return {};
+		}
+		const bool mutual = opt->method == 0;
 		sparse_mat<T, index_t>& mat = submat.get_mat();
 		constexpr index_t sv = index_sval<index_t>();
 
@@ -1553,45 +1487,31 @@ namespace SparseRREF {
 
 		pool.detach_loop(0, mat.nrow, [&](auto i) { mat[i].compress(); });
 
-		// store the pivots that have been used
-		// sv is not used
 		std::vector<index_t> rowpivs(mat.nrow, sv);
 		std::vector<std::vector<pivot_t<index_t>>> pivots;
-		std::vector<pivot_t<index_t>> n_pivots;
 
 		pool.wait();
 
-		size_t now_nnz = mat.nnz();
-		double density = (double)now_nnz / (mat.nrow * mat.ncol);
-		auto schur_complete_func = schur_strategy<T, index_t>(density);
+		const auto initial_nnz = mat.nnz();
+		const double density = double(initial_nnz) / (mat.nrow * mat.ncol);
+		const auto schur_complete_func = schur_strategy<T, index_t>(density);
 
 		if (opt->abort)
 			return pivots;
 
-		// eliminate rows with only one non-zero entry
+		// The first batch is reserved for singleton pivots.
+		pivots.emplace_back();
 		if (opt->eliminate_one_nnz) {
-			size_t count = eliminate_row_with_one_nnz_rec(submat, rowpivs, opt);
-			now_nnz = mat.nnz();
+			eliminate_row_with_one_nnz_rec(submat, rowpivs, opt);
 
 			for (size_t i = 0; i < mat.nrow; i++) {
 				if (rowpivs[i] != sv)
-					n_pivots.emplace_back(i, rowpivs[i]);
+					pivots.front().push_back({ index_t(i), rowpivs[i] });
 			}
 		}
-		pivots.push_back(n_pivots);
 
 		if (opt->abort)
 			return pivots;
-
-		// use a vector to label the left columns
-		std::vector<index_t> leftcols = perm_init((index_t)(mat.ncol));
-		for (size_t i = 0; i < mat.nrow; i++) {
-			if (rowpivs[i] != sv)
-				leftcols[rowpivs[i]] = sv; // mark as used
-		}
-		std::erase_if(leftcols, [](index_t i) { return i == sv; });
-
-		schur_helper_buffer<T, index_t> g_helper(nthreads, mat.ncol);
 
 		std::vector<size_t> leftrows;
 		leftrows.reserve(mat.nrow);
@@ -1601,79 +1521,46 @@ namespace SparseRREF {
 			}
 		);
 
-		int method = opt->method;
+		// As in direct RREF, each batch occupies a contiguous interval. Earlier
+		// columns keep their positions, so the map needs no per-batch reset.
+		std::vector<size_t> order(mat.ncol, SIZE_MAX);
+		schur_helper_buffer<T, index_t> g_helper(nthreads, mat.ncol);
+		std::vector<index_t> leftcols;
+		std::vector<mutual_pivot_column> columns;
+		std::vector<std::vector<mutual_column_summary<index_t>>> partial;
+		if (mutual && !leftrows.empty()) {
+			leftcols = perm_init(index_t(mat.ncol));
+			for (auto [r, c] : pivots.front())
+				leftcols[c] = sv;
+			std::erase(leftcols, sv);
 
-		// Only the right-only search can skip the per-thread transposes.
-		std::vector<sparse_mat<bool, index_t>> tranmat_vec;
-
-		if (method != 1) {
-			tranmat_vec.resize(nthreads);
-			for (auto& tmat : tranmat_vec)
-				tmat = sparse_mat<bool, index_t>(mat.ncol, mat.nrow);
-			pool.detach_loop(0, leftrows.size(), [&](size_t i) {
-				auto id = thread_id();
-				auto r = leftrows[i];
-				for (size_t j = 0; j < mat[r].nnz(); j++) {
-					tranmat_vec[id][mat[r](j)].push_back(r);
-				}
-				});
-			pool.wait();
-		}
-
-		std::vector<mutual_pivot_column> mutual_columns;
-		if (method == 3) {
 			// Singleton pivots have no entries in the remaining columns.
-			mutual_columns.resize(mat.ncol);
+			columns.resize(mat.ncol);
 			for (auto c : leftcols)
-				mutual_columns[c].weight = opt->col_weight(c);
-		}
-		else if (method == 0 || method == 2) {
-			// sort pivots by nnz, it will be faster
-			std::ranges::stable_sort(leftcols, std::less{},
-				[&tranmat_vec](size_t r) {
-					size_t nnz = 0;
-					for (auto& tmat : tranmat_vec) {
-						nnz += tmat[r].nnz();
-					}
-					return nnz;
-				});
+				columns[c].weight = opt->col_weight(c);
+			partial.resize(nthreads);
+			for (auto& local : partial)
+				local.resize(mat.ncol);
 		}
 
-		// for printing
-		double oldpr = 0;
-		int bitlen_nnz = num_digits(now_nnz) + 1;
-		int bitlen_ncol = num_digits(mat.ncol);
-
-		bit_array tmp_set(mat.ncol);
-
-		auto rank = pivots[0].size();
-		while (rank < mat.ncol) {
-			auto start = clocknow();
-
-			std::vector<pivot_t<index_t>> ps;
-
-			switch (method) {
-			case 1: ps = pivots_search_right(mat, leftrows, opt->col_weight); break;
-			case 3: ps = pivots_search_mutual(mat, tranmat_vec, leftcols, mutual_columns, pool); break;
-			default: ps = pivots_search(mat, tranmat_vec, leftrows, leftcols, opt->col_weight); break;
-			}
-
-			if (ps.size() == 0)
+		auto rank = pivots.front().size();
+		const size_t printstep = opt->print_step > 0 ? size_t(opt->print_step) : 1;
+		size_t last = rank;
+		auto start = clocknow();
+		while (rank < mat.ncol && !leftrows.empty()) {
+			auto ps = mutual
+				? pivots_search_mutual(mat, leftrows, leftcols, columns, partial, pool)
+				: pivots_search_right(mat, leftrows, opt->col_weight);
+			if (ps.empty())
 				break;
 
-			n_pivots.clear();
-			for (auto& [r, c] : ps) {
+			const auto& n_pivots = pivots.emplace_back(std::move(ps));
+			for (auto [r, c] : n_pivots) {
 				rowpivs[r] = c;
-				n_pivots.emplace_back(r, c);
+				order[c] = rank++;
 			}
-			pivots.push_back(n_pivots);
 
-			pool.detach_loop(0, n_pivots.size(), [&](size_t i) {
-				auto [r, c] = n_pivots[i];
-				T scalar = scalar_inv(*mat.find(r, c), F);
-				sparse_vec_rescale(mat[r], scalar, F);
-				mat[r].reserve(mat[r].nnz());
-				});
+			normalize_pivots(mat, n_pivots, F, pool);
 
 			size_t n_leftrows = 0;
 			for (size_t i = 0; i < leftrows.size(); i++) {
@@ -1693,169 +1580,41 @@ namespace SparseRREF {
 			if (opt->abort)
 				return pivots;
 
-			auto print_info = [&](size_t kk, size_t x, bool& print_once, double& oldpr) {
-				double pr = kk + (1.0 * ps.size() * x) / leftrows.size();
-				// require real progress, otherwise a round-entry report would show speed 0
-				if (opt->verbose && pr > oldpr && (print_once || pr - oldpr > opt->print_step)) {
-					auto end = clocknow();
-					now_nnz = mat.nnz();
-					auto now_alloc = mat.alloc();
-					progress(opt, "Col")
-						.add("%*zu/%zu", bitlen_ncol, (size_t)pr, mat.ncol)
-						.add("  rank: %*zu", bitlen_ncol, kk + ps.size())
-						.add("  nnz: %*zu", bitlen_nnz, now_nnz)
-						.add("  alloc: %*zu", bitlen_nnz, now_alloc)
-						.add("  density: %8.6g%%", density_percent(now_nnz, mat.nrow, mat.ncol))
-						.add("  speed: %8.6g col/s", rate_per_second(pr - oldpr, usedtime(start, end)))
-						.add("    ");
-					oldpr = pr;
-					start = end;
-					print_once = false;
+			std::atomic<size_t> done = 0;
+			pool.detach_blocks<size_t>(0, leftrows.size(), [&](const size_t s, const size_t e) {
+				auto id = thread_id();
+				schur_helper<T, index_t> helper(g_helper, id);
+				for (size_t i = s; i < e; i++) {
+					if (opt->abort)
+						return;
+					const auto r = leftrows[i];
+					// Scan the shorter side. The heap follows new hits caused by fill-in.
+					if (mat[r].nnz() < n_pivots.size())
+						direct_rref_row{ r }.update(mat, order, n_pivots, F, helper);
+					else
+						schur_complete_func(mat, r, n_pivots, F, helper);
 				}
-				};
+				if (opt->verbose)
+					done.fetch_add(e - s, std::memory_order_relaxed);
+				}, (leftrows.size() < 20 * nthreads ? 0 : leftrows.size() / 10));
 
-			if (method == 1) {
-				std::atomic<size_t> done_count = 0;
-				pool.detach_blocks<size_t>(0, leftrows.size(), [&](const size_t s, const size_t e) {
-					auto id = thread_id();
-					schur_helper<T, index_t> helper(g_helper, id);
-					for (size_t i = s; i < e; i++) {
-						schur_complete_func(mat, leftrows[i], n_pivots, F, helper);
-						done_count++;
-						if (opt->abort)
-							break;
-					}
-					}, (leftrows.size() < 20 * nthreads ? 0 : leftrows.size() / 10));
+			if (mutual)
+				std::erase_if(leftcols, [&](index_t c) { return columns[c].owner != SIZE_MAX; });
 
-				// remove used cols
-				size_t localcount = 0;
-				tmp_set.clear();
-				for (auto [r, c] : ps)
-					tmp_set.insert(c);
-				for (auto c : leftcols) {
-					if (!tmp_set.test(c)) {
-						leftcols[localcount] = c;
-						localcount++;
-					}
-				}
-				leftcols.resize(localcount);
-
-				bool print_once = true; // print at least once
-
-				localcount = 0;
-				while (done_count.load(std::memory_order_relaxed) < leftrows.size()) {
-					if (opt->abort) {
-						pool.purge();
-						pool.wait(); // the running tasks capture this frame's locals
-						return pivots;
-					}
-
-					print_info(rank, done_count.load(std::memory_order_relaxed), print_once, oldpr);
-					// block until the pool makes progress instead of polling
-					pool.wait_for(progress_poll_interval);
-				}
-				pool.wait();
+			wait_for_rref_rows(opt, done, leftrows.size(), rank);
+			if (opt->abort)
+				return pivots;
+			if (opt->verbose && (rank - last >= printstep || rank == mat.ncol)) {
+				const auto end = clocknow();
+				const auto nnz = mat.nnz();
+				progress(opt, "Col")
+					.add("%zu/%zu  rank: %zu", rank, mat.ncol, rank)
+					.add("  nnz: %zu  alloc: %zu", nnz, mat.alloc())
+					.add("  density: %8.6g%%", density_percent(nnz, mat.nrow, mat.ncol))
+					.add("  speed: %8.6g col/s", rate_per_second(rank - last, usedtime(start, end)));
+				last = rank;
+				start = end;
 			}
-			else {
-				std::vector<std::atomic<int>> flags(leftrows.size());
-				pool.detach_blocks<size_t>(0, leftrows.size(), [&](const size_t s, const size_t e) {
-					auto id = thread_id();
-					schur_helper<T, index_t> helper(g_helper, id);
-					for (size_t i = s; i < e; i++) {
-						schur_complete_func(mat, leftrows[i], n_pivots, F, helper);
-						flags[i].store(1, std::memory_order_release);
-						if (opt->abort)
-							break;
-					}
-					}, (leftrows.size() < 20 * nthreads ? 0 : leftrows.size() / 10));
-
-				// remove used cols
-				std::atomic<size_t> localcount = 0;
-				tmp_set.clear();
-				for (auto [r, c] : ps)
-					tmp_set.insert(c);
-				for (auto c : leftcols) {
-					if (!tmp_set.test(c)) {
-						leftcols[localcount] = c;
-						localcount++;
-						for (auto& tranmat : tranmat_vec)
-							tranmat[c].zero();
-					}
-					else {
-						for (auto& tranmat : tranmat_vec)
-							tranmat[c].clear();
-					}
-				}
-				leftcols.resize(localcount);
-
-				bool print_once = true; // print at least once
-
-				localcount = 0;
-				while (localcount < leftrows.size()) {
-					// if the pool is free and too many rows left, use pool
-					if (localcount * 2 < leftrows.size() && pool.get_tasks_total() == 0) {
-						std::vector<size_t> newleftrows;
-						for (size_t i = 0; i < leftrows.size(); i++) {
-							if (flags[i].load(std::memory_order_acquire))
-								newleftrows.push_back(leftrows[i]);
-						}
-
-						pool.detach_loop(0, newleftrows.size(), [&](size_t i) {
-							auto row = newleftrows[i];
-							auto id = thread_id();
-							for (size_t j = 0; j < mat[row].nnz(); j++) {
-								auto col = mat[row](j);
-								tranmat_vec[id][col].push_back(row, true);
-							}
-							localcount++;
-							}, (newleftrows.size() < 20 * nthreads ? 0 : newleftrows.size() / 10));
-
-						if (opt->verbose) {
-							while (localcount.load(std::memory_order_relaxed) < leftrows.size() && !(opt->abort)) {
-								print_info(rank, localcount.load(std::memory_order_relaxed), print_once, oldpr);
-								// block until the pool makes progress instead of polling
-								pool.wait_for(progress_poll_interval);
-							}
-						}
-
-						pool.wait();
-					}
-
-					for (size_t i = 0; i < leftrows.size() && localcount < leftrows.size(); i++) {
-						if (flags[i].load(std::memory_order_acquire)) {
-							auto row = leftrows[i];
-							for (size_t j = 0; j < mat[row].nnz(); j++) {
-								tranmat_vec[0][mat[row](j)].push_back(row, true);
-							}
-							flags[i].store(0, std::memory_order_relaxed);
-							localcount++;
-
-							if (localcount * 2 < leftrows.size() && pool.get_tasks_total() == 0)
-								break;
-						}
-					}
-
-					if (opt->abort) {
-						pool.purge();
-						pool.wait(); // the running tasks capture this frame's locals
-						return pivots;
-					}
-
-					print_info(rank, localcount, print_once, oldpr);
-				}
-				pool.wait();
-			}
-
-			// if the number of new pivots is less than 1% of the total columns, 
-			// it is very expansive to compute the transpose of the matrix
-			// so we only search the right columns
-			if (method == 2 && ps.size() < mat.ncol / 100) {
-				method = 1;
-				for (auto& tranmat : tranmat_vec)
-					tranmat.clear();
-			}
-
-			rank += n_pivots.size();
 		}
 
 		if (opt->verbose)
@@ -2013,8 +1772,6 @@ namespace SparseRREF {
 	std::vector<std::vector<pivot_t<index_t>>> sparse_mat_rref_reconstruct(
 		sparse_mat<rat_t, index_t>& mat, rref_option_t opt, const bool checkrank = false) {
 
-		constexpr index_t sv = index_sval<index_t>();
-
 		auto& pool = opt->pool;
 
 		pool.detach_loop(0, mat.nrow, [&](auto i) { mat[i].compress(); });
@@ -2113,17 +1870,9 @@ namespace SparseRREF {
 		if (opt->abort)
 			return pivots;
 
-		// set rows not in pivots to zero
-		if (!isok) {
-			std::vector<index_t> rowset(mat.nrow, sv);
-			for (auto p : pivots)
-				for (auto [r, c] : p)
-					rowset[r] = c;
-			for (size_t i = 0; i < mat.nrow; i++)
-				if (rowset[i] == sv) {
-					mat[i].clear();
-				}
-		}
+		// Clear once on the source. Each subsequent modular image has those rows empty.
+		if (!isok)
+			clear_nonpivot_rows(mat, pivots);
 
 		while (!isok && !opt->abort) {
 			prime = next_prime(prime);
@@ -2142,7 +1891,7 @@ namespace SparseRREF {
 			pool.wait();
 			if (opt->abort)
 				break;
-			sparse_mat_direct_rref(matul, pivots, F, opt);
+			sparse_mat_direct_rref(matul, pivots, F, opt, false);
 			// An aborted direct RREF may have incomplete rows.
 			if (opt->abort)
 				break;
@@ -2242,9 +1991,8 @@ namespace SparseRREF {
 			return 2;
 		}
 
-		auto& pool = opt->pool;
-
-		// define the Augmented matrix
+		// Keep the original width even if the input and output alias.
+		const size_t n = M.ncol;
 		M1 = M;
 		M1.compress();
 		for (size_t i = 0; i < M1.nrow; i++) {
@@ -2252,16 +2000,15 @@ namespace SparseRREF {
 				std::cerr << "Error: sparse_mat_inverse: matrix is not invertible" << std::endl;
 				return 2;
 			}
-			M1[i].push_back(i + M.ncol, (T)1);
+			M1[i].push_back(i + n, (T)1);
 		}
 		M1.ncol *= 2;
 
 		// backup the option
 		auto old_col_weight = opt->col_weight;
-		std::function<int64_t(int64_t)> new_col_weight = [&](int64_t i) {
-			return ((i < M.ncol) ? old_col_weight(i) : -1);
+		opt->col_weight = [&](int64_t i) {
+			return size_t(i) < n ? old_col_weight(i) : -1;
 			};
-		opt->col_weight = new_col_weight;
 		bool is_back_sub = opt->is_back_sub;
 		opt->is_back_sub = true;
 
@@ -2285,36 +2032,23 @@ namespace SparseRREF {
 			return 3;
 		}
 
-		if (opt->abort) {
-			// the elimination or the back substitution stopped early: the pivot submatrix is
-			// not diagonal, so the extraction below would read garbage
-			opt->col_weight = old_col_weight;
-			opt->is_back_sub = is_back_sub;
+		opt->col_weight = old_col_weight;
+		opt->is_back_sub = is_back_sub;
+		if (opt->abort)
 			return 4;
-		}
 
-		std::vector<pivot_t<index_t>> flatten_pivots;
+		// A full-rank left block has exactly one pivot row for every original column.
+		std::vector<size_t> perm(n);
 		size_t rank = 0;
-		for (auto& p : pivots) {
+		for (const auto& p : pivots) {
 			rank += p.size();
-			flatten_pivots.insert(flatten_pivots.end(), p.begin(), p.end());
+			for (auto [r, c] : p)
+				perm[c] = r;
 		}
 
-		if (rank != M.nrow) {
+		if (rank != n) {
 			std::cerr << "Error: sparse_mat_inverse: matrix is not invertible" << std::endl;
-			// restore the option
-			opt->col_weight = old_col_weight;
-			opt->is_back_sub = is_back_sub;
 			return 2;
-		}
-
-		auto perm = perm_init(M.nrow);
-		std::sort(perm.begin(), perm.end(),
-			[&](size_t a, size_t b) {
-				return flatten_pivots[a].c < flatten_pivots[b].c;
-			});
-		for (size_t i = 0; i < M.nrow; i++) {
-			perm[i] = flatten_pivots[perm[i]].r;
 		}
 
 		permute(perm, M1.rows);
@@ -2324,15 +2058,11 @@ namespace SparseRREF {
 			// we need to remove it
 			for (size_t j = 0; j < M1[i].nnz() - 1; j++) {
 				M1[i][j] = M1[i][j + 1];
-				M1[i](j) = M1[i](j + 1) - M.ncol;
+				M1[i](j) = M1[i](j + 1) - n;
 			}
 			M1[i].resize(M1[i].nnz() - 1);
 		}
-		M1.ncol = M.ncol;
-
-		// restore the option
-		opt->col_weight = old_col_weight;
-		opt->is_back_sub = is_back_sub;
+		M1.ncol = n;
 
 		return 0;
 	}

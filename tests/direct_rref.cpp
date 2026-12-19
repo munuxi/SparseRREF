@@ -11,6 +11,32 @@ static void check(bool ok, const char* message) {
     }
 }
 
+template<class T, class I>
+static void check_singleton_replay(const field_t& F, rref_option_t opt) {
+    sparse_mat<T, I> mat(5, 4);
+    mat[0].push_back(0, T(10)); // Outside the view, competing with row 1.
+    mat[1].push_back(0, T(2));
+    mat[2].push_back(0, T(1));
+    mat[2].push_back(1, T(3));  // Becomes a singleton in the second round.
+    for (I c = 0; c < 4; ++c) mat[3].push_back(c, T(1));
+    mat[4].push_back(2, T(1));  // Outside the view, competing with a later pivot.
+    auto expected = mat;
+    sparse_mat_subview<T, I> view(expected, {1, 2, 3});
+    const auto p = sparse_mat_rref_forward(view, F, opt);
+    check(p.size() == 2 && p[0].size() == 2 && p[0][0].r == 1 && p[0][1].r == 2,
+          "missing singleton rounds");
+    triangular_solver_2(expected, p, F, opt);
+    for (bool clear : {false, true}) {
+        auto actual = mat;
+        sparse_mat_direct_rref(actual, p, F, opt, clear);
+        check(!opt->abort, "aborted singleton replay");
+        for (int r : {1, 2, 3})
+            check(actual[r] == expected[r], "changed a supplied pivot during replay");
+        for (int r : {0, 4})
+            check(clear ? actual[r].nnz() == 0 : actual[r] == mat[r], "row outside the view");
+    }
+}
+
 template <typename T, typename I>
 static void check_fill(const field_t& F, rref_option_t opt) {
     // The pivot order 3,1,5,0 is deliberately different from column order.
@@ -81,6 +107,11 @@ int main() {
         rref_option_t opt;
         opt->pool.reset(threads);
         opt->pool.set_cleanup_func([] { flint_cleanup(); });
+        for (int method : {0, 1}) {
+            opt->method = method;
+            check_singleton_replay<ulong, int>(field_t(FIELD_Fp, 101), opt);
+            check_singleton_replay<rat_t, uint32_t>(field_t(FIELD_QQ), opt);
+        }
         opt->eliminate_one_nnz = false;
         check_fill<ulong, int>(field_t(FIELD_Fp, 101), opt);
         check_fill<rat_t, uint32_t>(field_t(FIELD_QQ), opt);

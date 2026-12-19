@@ -17,7 +17,7 @@
 	Needs["SparseRREF`"];
 	mat = SparseArray @ { {10, 0, 20}, {30, 40, 50} };
 	p = 7;
-	{rref, kernel} = SparseRREF[mat, Modulus -> p, "OutputMode" -> "RREF,Kernel", "Method" -> "Hybrid", "Threads" -> 0];
+	{rref, kernel} = SparseRREF[mat, Modulus -> p, "OutputMode" -> "RREF,Kernel", "Method" -> "Mutual", "Threads" -> 0];
 	```
 	See detailed instructions in SparseRREF.wl and in Readme.md.
 
@@ -78,10 +78,10 @@
 	   same way, see SparseRREF.wl. *)
 
 	(* outputMode 0 returns the RREF. Use 1 to also return the kernel. *)
-	modrref[mat_SparseArray, p_?IntegerQ, outputMode_ : 0, method_ : 3, backSub_ : True, nthread_ : 1, verbose_ : False, printStep_ : 100] :=
+	modrref[mat_SparseArray, p_?IntegerQ, outputMode_ : 0, method_ : 0, backSub_ : True, nthread_ : 1, verbose_ : False, printStep_ : 100] :=
 		BinaryDeserialize[modRREFLibFunction[BinarySerialize[mat], p, outputMode, method, backSub, nthread, verbose, printStep, False]];
 
-	ratrref[mat_SparseArray, outputMode_ : 0, method_ : 3, backSub_ : True, nthread_ : 1, verbose_ : False, printStep_ : 100] :=
+	ratrref[mat_SparseArray, outputMode_ : 0, method_ : 0, backSub_ : True, nthread_ : 1, verbose_ : False, printStep_ : 100] :=
 		BinaryDeserialize[ratRREFLibFunction[BinarySerialize[mat], outputMode, method, backSub, nthread, verbose, printStep, False]];
 
 	```

@@ -100,10 +100,8 @@ int main(int argc, char** argv) {
 		.nargs(0);
 	program.add_argument("-m", "--method")
 		.help("method of RREF:\n"
-			"0: right and left search (permuted)\n"
-			"1: right search with recursive row costs (standard RREF up to row permutation)\n"
-			"2: hybrid of methods 0 and 1 (permuted)\n"
-			"3: mutual search using full column nnz (permuted)")
+			"0: mutual search using full column nnz (permuted)\n"
+			"1: right search with recursive row costs (standard RREF up to row permutation)")
 		.default_value(default_rref_method)
 		.nargs(1)
 		.scan<'i', int>();
@@ -197,7 +195,7 @@ int main(int argc, char** argv) {
 	opt->method = program.get<int>("--method");
 	if (!valid_rref_method(opt->method)) {
 		std::cerr << "The method is not valid: " << opt->method
-			<< ". It should be 0, 1, 2 or 3." << std::endl;
+			<< ". It should be 0 or 1." << std::endl;
 		exit(1);
 	}
 	if (nthread < 0) {

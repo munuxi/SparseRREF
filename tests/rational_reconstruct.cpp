@@ -79,7 +79,7 @@ static void check_rref(size_t threads, ulong bits) {
     opt->method = 1;
     opt->pool.reset(threads);
     opt->pool.set_cleanup_func([] { flint_cleanup(); });
-    sparse_mat<rat_t, int> m(12, 15);
+    sparse_mat<rat_t, int> m(13, 15);
     for (int i = 0; i < 12; ++i) {
         const int_t d = (int_t(1) << bits) + (i % 2 ? 1 : 3);
         m[i].push_back(i, rat_t(1));
@@ -88,6 +88,7 @@ static void check_rref(size_t threads, ulong bits) {
         m[i].push_back(14, rat_t(3));
     }
     const auto expected = m;
+    m[12] = m[0]; // The dependent row must stay empty across subsequent primes.
     const auto pivots = sparse_mat_rref_reconstruct(m, opt);
     check(!pivots.empty() && !opt->abort && m.nnz() == expected.nnz(), "rational RREF");
     for (size_t i = 0; i < m.nrow; ++i) {

@@ -24,11 +24,9 @@
       2, "RREF,Pivots": returns {rref, pivots}.
       3, "RREF,Kernel,Pivots": returns {rref, kernel, pivots}.
     - "Method":
-      0, "RightAndLeft": right and left search.
+      0, "Mutual": mutual search using full column nnz, including earlier pivot rows (default).
       1, "Right": right search with recursive row costs. The leftmost independent
         columns are pivots, giving the standard RREF up to row permutation.
-      2, "Hybrid": starts with "RightAndLeft" and switches to "Right" for small batches.
-      3, "Mutual": mutual search using full column nnz, including earlier pivot rows (default).
     - "BackwardSubstitution":
       True: submatrix rref[[ pivots[[All,1]], pivots[[All,2]] ]] is an identity matrix (default).
       False: submatrix is upper triangular (a kernel is requested: the backward substitution
@@ -118,7 +116,7 @@
     (* Finite Field *)
     mat = SparseArray @ { {10, 0, 20}, {30, 40, 50} };
     p = 7;
-    {rref, kernel} = SparseRREF[mat, Modulus -> p, "OutputMode" -> "RREF,Kernel", "Method" -> "Hybrid", "Threads" -> 1];
+    {rref, kernel} = SparseRREF[mat, Modulus -> p, "OutputMode" -> "RREF,Kernel", "Method" -> "Mutual", "Threads" -> 1];
     
     (* --- MatMul Example --- *)
     (* Rationals *)
@@ -433,12 +431,8 @@ throwOptionError[optionName_?StringQ, optionValue_, allowedValues_] := (
 methodToInteger = <|
   0 -> 0,
   1 -> 1,
-  2 -> 2,
-  3 -> 3,
-  "RightAndLeft" -> 0,
-  "Right" -> 1,
-  "Hybrid" -> 2,
-  "Mutual" -> 3
+  "Mutual" -> 0,
+  "Right" -> 1
 |>;
 
 (* TODO: maybe allow arbitrary lists, e.g. {"Pivots", "RREF", "Kernel"}? *)

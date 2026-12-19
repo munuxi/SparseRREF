@@ -18,7 +18,6 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
-#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -60,10 +59,10 @@
 
 namespace SparseRREF {
 	// version
-	static const char version[] = "v0.5.0";
+	static const char version[] = "v0.5.1";
 	static const int version_major = 0;
 	static const int version_minor = 5;
-	static const int version_patch = 0;
+	static const int version_patch = 1;
 
 	enum SPARSE_FILE_TYPE {
 		SPARSE_FILE_TYPE_PLAIN,
@@ -242,14 +241,12 @@ namespace SparseRREF {
 	}
 
 	// rref_option
-	// method 0: right and left search
+	// method 0: mutual search using full column nnz, including earlier pivot rows
 	// method 1: right search with recursive pivot row costs (standard RREF with default weights)
-	// method 2: hybrid, starting with method 0 and switching to method 1
-	// method 3: mutual search using full column nnz, including earlier pivot rows
-	inline constexpr int default_rref_method = 3;
+	inline constexpr int default_rref_method = 0;
 
 	inline constexpr bool valid_rref_method(int64_t method) {
-		return method >= 0 && method <= 3;
+		return method == 0 || method == 1;
 	}
 
 	struct rref_option {

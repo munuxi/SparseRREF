@@ -46,6 +46,25 @@ static void check_reduction(const field_t& field, rref_option_t opt) {
     }
 }
 
+template<class T, class I>
+static void check_short_row_fill(const field_t& field, rref_option_t opt) {
+    sparse_mat<T, I> mat(6, 7);
+    for (auto [r, c] : std::vector<pivot_t<I>>{
+             {0, 0}, {0, 2}, {1, 1}, {1, 2}, {2, 2}, {2, 5}, {3, 3}, {3, 5},
+             {4, 4}, {4, 5}, {5, 0}, {5, 1}, {5, 6}})
+        mat[r].push_back(c, T(1));
+
+    // Row 5 initially hits pivots 0 and 1. Both contribute to pivot 2,
+    // which must also be eliminated before the next batch.
+    opt->method = 1;
+    const auto p = sparse_mat_rref_forward(mat, field, opt);
+    check(p.size() == 3 && p[1].size() == 5 && p[2].size() == 1 &&
+          p[2][0].r == 5 && p[2][0].c == 5, "wrong pivot after short row fill");
+    const auto& row = mat[5];
+    check(row.nnz() == 2 && row(0) == 5 && row[0] == T(1) &&
+          row(1) == 6 && row[1] == scalar_inv(T(2), field), "unprocessed fill-in");
+}
+
 static void check_candidates() {
     sparse_mat<ulong, int> mat(4, 6);
     for (int c : {0, 2, 3, 4}) mat[0].push_back(c, 1);
@@ -97,21 +116,6 @@ static void check_narrow_indices() {
     check(p.size() == 1 && p[0].c == 255 && p[0].r == 0, "truncated candidate link or column");
 }
 
-static void check_hybrid(const field_t& field, rref_option_t opt) {
-    // The first bidirectional batch selects just (0,0). Its Schur complement
-    // is chain() shifted one column to the right. 1 < 200 / 100 triggers RW.
-    auto tail = chain<ulong, int>();
-    sparse_mat<ulong, int> mat(5, 200);
-    for (int r = 0; r < 5; ++r)
-        for (int c = 0; c < 10; ++c)
-            mat[r].push_back(c, r && c && tail[r - 1].find(c - 1) ? 2 : 1);
-    opt->method = 2;
-    const auto p = sparse_mat_rref(mat, field, opt);
-    check(p.size() == 4 && p[1].size() == 1 && p[1][0].r == 0 && p[1][0].c == 0 &&
-          p[2].size() == 3 && p[2][0].r == 2 && p[2][0].c == 1 && p[3].size() == 1 &&
-          p[3][0].r == 1 && p[3][0].c == 4 && opt->method == 2, "wrong hybrid switch");
-}
-
 int main() {
     Flint::set_memory_functions();
     const field_t fp(FIELD_Fp, 101), qq(FIELD_QQ);
@@ -125,8 +129,9 @@ int main() {
         opt->pool.set_cleanup_func([] { flint_cleanup(); });
         check_reduction<ulong, int>(fp, opt);
         check_reduction<rat_t, uint32_t>(qq, opt);
-        check_hybrid(fp, opt);
+        check_short_row_fill<ulong, int>(fp, opt);
+        check_short_row_fill<rat_t, uint32_t>(qq, opt);
     }
     flint_cleanup_master();
-    std::cout << "PASS recursive right search and hybrid switch\n";
+    std::cout << "PASS recursive right search\n";
 }
