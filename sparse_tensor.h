@@ -418,8 +418,9 @@ namespace SparseRREF {
 		if (keyed_leftB && !single_leftB)
 			key_leftB.resize(B.nnz());
 
-		// a label below zero does not order like the packed tuple, so the keys are dropped then
-		std::atomic<bool> negative{ false };
+		// Negative labels do not order like packed keys. B's free labels must also fit their
+		// dimensions, since the dense accumulator uses the packed key as an array index.
+		std::atomic<bool> invalid_key{ false };
 		for (size_t k = 0; k < A.nnz() && (keyed_contract || keyed_leftA); k++) {
 			auto ptr = A.index(permA_at(k));
 			if (keyed_contract) {
@@ -427,7 +428,7 @@ namespace SparseRREF {
 				for (size_t l = 0; l < i1i2_size; l++) {
 					const auto value = ptr[i1[l]];
 					if (value < 0)
-						negative.store(true, std::memory_order_relaxed);
+						invalid_key.store(true, std::memory_order_relaxed);
 					key += static_cast<size_t>(value) * cstride[l];
 				}
 				key_contract_A[k] = key;
@@ -436,14 +437,14 @@ namespace SparseRREF {
 				if (single_leftA) {
 					// a single free index is its own key, so only its sign is left to report
 					if (ptr[index_perm_A[0]] < 0)
-						negative.store(true, std::memory_order_relaxed);
+						invalid_key.store(true, std::memory_order_relaxed);
 				}
 				else {
 					size_t key = 0;
 					for (size_t l = 0; l < left_size_A; l++) {
 						const auto value = ptr[index_perm_A[l]];
 						if (value < 0)
-							negative.store(true, std::memory_order_relaxed);
+							invalid_key.store(true, std::memory_order_relaxed);
 						key += static_cast<size_t>(value) * stride_leftA[l];
 					}
 					key_leftA[k] = key;
@@ -456,34 +457,27 @@ namespace SparseRREF {
 		// parallel path and it is handed to the pool
 		auto pack_B = [&](const size_t k) {
 			auto ptr = B.index(permB_at(k));
-			for (size_t l = 0; l < left_size_B; l++)
-				index_leftB_cache[k * left_size_B + l] = ptr[index_perm_B[i1i2_size + l]];
+			size_t free_key = 0;
+			for (size_t l = 0; l < left_size_B; l++) {
+				const auto axis = index_perm_B[i1i2_size + l];
+				const auto value = ptr[axis];
+				if (value < 0 || static_cast<size_t>(value) >= dimsB[axis])
+					invalid_key.store(true, std::memory_order_relaxed);
+				index_leftB_cache[k * left_size_B + l] = value;
+				if (keyed_leftB && !single_leftB)
+					free_key += static_cast<size_t>(value) * stride_leftB[l];
+			}
+			if (keyed_leftB && !single_leftB)
+				key_leftB[k] = free_key;
 			if (keyed_contract) {
 				size_t key = 0;
 				for (size_t l = 0; l < i1i2_size; l++) {
 					const auto value = ptr[i2[l]];
 					if (value < 0)
-						negative.store(true, std::memory_order_relaxed);
+						invalid_key.store(true, std::memory_order_relaxed);
 					key += static_cast<size_t>(value) * cstride[l];
 				}
 				key_contract_B[k] = key;
-			}
-			if (keyed_leftB) {
-				if (single_leftB) {
-					// same as A: the free index is the key, and it has just been copied to the cache
-					if (index_leftB_cache[k] < 0)
-						negative.store(true, std::memory_order_relaxed);
-				}
-				else {
-					size_t key = 0;
-					for (size_t l = 0; l < left_size_B; l++) {
-						const auto value = ptr[index_perm_B[i1i2_size + l]];
-						if (value < 0)
-							negative.store(true, std::memory_order_relaxed);
-						key += static_cast<size_t>(value) * stride_leftB[l];
-					}
-					key_leftB[k] = key;
-				}
 			}
 			};
 
@@ -497,7 +491,7 @@ namespace SparseRREF {
 				pack_B(k);
 		}
 
-		if (negative.load(std::memory_order_relaxed)) {
+		if (invalid_key.load(std::memory_order_relaxed)) {
 			keyed_contract = false;
 			keyed_leftA = false;
 			keyed_leftB = false;
@@ -743,7 +737,46 @@ namespace SparseRREF {
 				};
 			};
 
-		auto method = [&]<typename Sink>(Sink& C, size_t ss, size_t ee) {
+		// Only rows reaching at least three runs use an accumulator. Keep the heap for
+		// very wide or sparsely occupied key spaces.
+		size_t width = keyed_leftB ? stride_leftB[0] * dimsC[left_size_A] : 0;
+		if (!width || width > (1u << 21) || width / 32 > B.nnz() || runsB < 3 ||
+			std::adjacent_find(rowptrA.begin(), rowptrA.end(),
+				[](size_t first, size_t last) { return last - first >= 3; }) == rowptrA.end())
+			width = 0;
+
+		// A single index is its own slot. Rank longer free tuples in key order so that
+		// only tuples that occur in B take a slot and the two-run merge keeps its order.
+		std::vector<index_p> free_tuple;
+		if (width && !single_leftB) {
+			std::vector<uint32_t> slot(width);
+			for (auto key : key_leftB)
+				slot[key] = 1;
+			uint32_t count = 0;
+			for (auto& s : slot)
+				if (s) s = count++;
+			width = count;
+			free_tuple.resize(width);
+			for (size_t b = 0; b < B.nnz(); b++) {
+				auto& key = key_leftB[b];
+				key = slot[key];
+				free_tuple[key] = index_leftB_cache.data() + b * left_size_B;
+			}
+		}
+
+		// Bound the combined scratch of all workers to about 64 MiB.
+		const size_t rows = rowptrA.size() - 1;
+		const bool parallel = pool && rows >= 2 * nthread;
+		const size_t workers = parallel ? nthread : 1;
+		if (width > (64u << 20) / workers / (sizeof(T) + sizeof(size_t) + 1))
+			width = 0;
+		std::vector<size_t> seen(parallel ? workers * width : 0);
+		dense_cache_t<T> sums(workers * width);
+		std::vector<nonzero_cols> touched;
+		if (width)
+			touched.assign(workers, nonzero_cols(width));
+
+		auto method = [&]<typename Sink>(Sink& C, size_t ss, size_t ee, size_t worker = 0) {
 			// the pass that only counts positions is the one that counts into count_sink
 			constexpr bool structural = std::is_same_v<Sink, count_sink>;
 			index_v indexC(dimsC.size());
@@ -847,6 +880,39 @@ namespace SparseRREF {
 					while (p1 < run_last[1])
 						advance(1, p1++);
 				}
+				else if (width) {
+					const size_t offset = worker * width;
+					auto& active = touched[worker];
+					for (size_t j = 0; j < m; j++) {
+						for (size_t b = run_first[j]; b < run_last[j]; b++) {
+							const size_t x = key_leftB_at(b);
+							if constexpr (structural) {
+								// Count each slot once without clearing the marks between rows.
+								auto& mark = seen[offset + x];
+								C.n += mark != k + 1;
+								mark = k + 1;
+							}
+							else {
+								auto& sum = sums.data()[offset + x];
+								auto product = scalar_mul(run_val[j], val_B_at(b), F);
+								if (active.test(x))
+									sum = scalar_add(sum, product, F);
+								else {
+									active.insert(x);
+									sum = std::move(product);
+								}
+							}
+						}
+					}
+					// A partial sum can cancel and later become nonzero. Filter only at emission.
+					if constexpr (!structural) {
+						active.enumerate_and_clear([&](size_t, size_t x) {
+							index_t index = static_cast<index_t>(x);
+							emit(single_leftB ? &index : free_tuple[x],
+								[&]() -> const T& { return sums.data()[offset + x]; });
+							});
+					}
+				}
 				// several runs are merged: the smallest of the entries that wait at their fronts comes
 				// first, and the ones that share a free tuple are added up
 				else {
@@ -920,16 +986,7 @@ namespace SparseRREF {
 			};
 
 		// parallel version
-		if (pool != nullptr) {
-			const size_t rows = rowptrA.size() - 1;
-
-			if (rows < 2 * nthread) {
-				method(C, 0, rows);
-				// this path grows C by push_back, so its capacity can be twice what it holds
-				C.shrink_to_fit();
-				return C;
-			}
-
+		if (parallel) {
 			size_t nblocks = rows < 64 * nthread ? nthread : 8 * nthread;
 
 			// the work of a row is the number of entries of B that it reads, which varies widely from
@@ -966,7 +1023,7 @@ namespace SparseRREF {
 			std::vector<size_t> start_pos(nblocks + 1, 0);
 			pool->detach_sequence(0, nblocks, [&](const size_t i) {
 				count_sink sink;
-				method(sink, ranges[i].first, ranges[i].second);
+				method(sink, ranges[i].first, ranges[i].second, thread_id());
 				start_pos[i + 1] = sink.n;
 				});
 			pool->wait();
@@ -978,7 +1035,7 @@ namespace SparseRREF {
 			std::vector<size_t> written(nblocks, 0);
 			pool->detach_sequence(0, nblocks, [&](const size_t i) {
 				slice_sink sink{ &C, start_pos[i] };
-				method(sink, ranges[i].first, ranges[i].second);
+				method(sink, ranges[i].first, ranges[i].second, thread_id());
 				written[i] = sink.pos - start_pos[i];
 				});
 			pool->wait();
@@ -1005,8 +1062,8 @@ namespace SparseRREF {
 			return C;
 		}
 		else {
-			method(C, 0, rowptrA.size() - 1);
-			// as above: the merge reserves exactly, this path does not
+			method(C, 0, rows);
+			// This path grows C by push_back, so its capacity can be twice what it holds.
 			C.shrink_to_fit();
 			return C;
 		}
