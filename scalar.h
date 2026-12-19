@@ -583,6 +583,18 @@ namespace Flint {
 			c = n_invmod(fmpz_fdiv_ui(m1.data(), m2), m2);
 		}
 
+		// Cross multiplication also rejects a reduced fraction with m2 dividing its denominator.
+		bool matches(const rat_t& q, ulong residue) const {
+			const ulong num = fmpz_get_nmod(q.num_data(), mod);
+			return q.is_integer() ? num == residue :
+				num == nmod_mul(residue, fmpz_get_nmod(q.den_data(), mod), mod);
+		}
+
+		// q was reconstructed or verified at every prime dividing m1.
+		void restore(int_t& residue, const rat_t& q) const {
+			fmpq_mod_fmpz(residue.data(), q.data(), m1.data());
+		}
+
 		void next(int_t& r1, const ulong r2) const {
 			const ulong r1mod = fmpz_get_nmod(r1.data(), mod);
 			const ulong s = n_mulmod2_preinv(n_submod(r2, r1mod, m2), c, m2, m2inv);

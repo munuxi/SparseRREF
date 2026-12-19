@@ -1956,9 +1956,9 @@ namespace SparseRREF {
 		return h;
 	}
 
-	// One state per worker and modulus. Every denominator obtained by
+	// One state per reconstruction attempt. Every denominator obtained by
 	// reconstruction is coprime to the modulus, hence so is their LCM.
-	struct alignas(64) rational_reconstruction {
+	struct rational_reconstruction {
 		rational_height height;
 		int_t y;
 		bool ok = true;
@@ -1982,6 +1982,46 @@ namespace SparseRREF {
 				height.include(q);
 				// The peak cannot decrease as the LCM grows.
 				ok = height.peak < mod;
+			}
+		}
+	};
+
+	// A nonempty row is represented by either its CRT residues or a candidate
+	// in matq. A candidate must agree with every subsequent prime.
+	struct rational_reconstruction_row {
+		size_t index;
+		std::vector<int_t> residues;
+		rational_height height;
+
+		void update(std::span<rat_t> q, std::span<const ulong> a, const int_t& mod,
+			const int_t& bound, const crt_ui_stream_t* crt, bool attempt) {
+			rational_reconstruction state;
+			state.ok = attempt;
+			if (!crt) {
+				for (size_t j = 0; j < a.size() && state.ok; j++)
+					state.next(q[j], a[j], mod, bound);
+				if (!state.ok)
+					residues.assign(a.begin(), a.end());
+			}
+			else {
+				if (residues.empty()) {
+					if (std::equal(q.begin(), q.end(), a.begin(), a.end(),
+						[&](const rat_t& x, ulong r) { return crt->matches(x, r); }))
+						return;
+					// Recover the entire old modulus, including all verified primes,
+					// before overwriting any of the candidate entries.
+					residues.resize(q.size());
+					for (size_t j = 0; j < q.size(); j++)
+						crt->restore(residues[j], q[j]);
+				}
+				for (size_t j = 0; j < a.size(); j++) {
+					crt->next(residues[j], a[j]);
+					state.next(q[j], residues[j], mod, bound);
+				}
+			}
+			if (state.ok) {
+				height = std::move(state.height);
+				residues.clear();
 			}
 		}
 	};
@@ -2015,7 +2055,6 @@ namespace SparseRREF {
 		constexpr index_t sv = index_sval<index_t>();
 
 		auto& pool = opt->pool;
-		auto nthreads = pool.get_thread_count();
 
 		pool.detach_loop(0, mat.nrow, [&](auto i) { mat[i].compress(); });
 		pool.wait();
@@ -2055,37 +2094,54 @@ namespace SparseRREF {
 
 		int_t mod = prime;
 
-		int_t bound = reconstruction_bound(mod);
 		const int_t height_factor = m_height * mat.ncol;
-		auto check_height = [&](const rational_height& h, const int_t& modulus) {
-			return h.peak == 0 ? height_factor < modulus : height_factor * h.peak < modulus;
-		};
-		rational_reconstruction first;
 		sparse_mat<rat_t, index_t> matq(mat.nrow, mat.ncol);
+		std::vector<rational_reconstruction_row> rows;
+		for (size_t i = 0; i < mat.nrow; i++)
+			if (matul[i].nnz())
+				rows.push_back({ i, {}, {} });
 
-		std::vector<size_t> leftrows;
+		auto reconstruct = [&](const int_t& modulus, const crt_ui_stream_t* crt = nullptr) {
+			const int_t bound = reconstruction_bound(modulus);
+			// Split uneven row costs over several independent blocks per worker.
+			const size_t blocks = 16 * pool.get_thread_count();
+			pool.detach_blocks<size_t>(0, rows.size(), [&](size_t first, size_t last) {
+				bool attempt = true;
+				for (size_t i = first; i < last; i++) {
+					if (opt->abort)
+						return;
+					auto& row = rows[i];
+					auto& q = matq[row.index];
+					const auto& a = matul[row.index];
+					if (!crt) {
+						q.reserve(a.nnz());
+						q.resize(a.nnz());
+						std::copy_n(a.indices, a.nnz(), q.indices);
+					}
+					row.update(q.entry_span(), a.entry_span(), modulus, bound, crt, attempt);
+					// After the first failure, keep verifying candidates and updating
+					// CRT in this block, but defer further attempts to the next prime.
+					if (!row.residues.empty())
+						attempt = false;
+				}
+				}, blocks);
+			pool.wait();
 
-		for (size_t i = 0; i < mat.nrow; i++) {
-			size_t nnz = matul[i].nnz();
-			if (nnz == 0)
-				continue;
-			leftrows.push_back(i);
-			matq[i].reserve(nnz);
-			matq[i].resize(nnz);
-			for (size_t j = 0; j < nnz; j++) {
-				matq[i](j) = matul[i](j);
-				if (first.ok)
-					first.next(matq[i][j], matul[i][j], mod, bound);
+			if (opt->abort || height_factor >= modulus)
+				return false;
+			for (const auto& row : rows)
+				if (!row.residues.empty())
+					return false;
+			rational_height total;
+			for (const auto& row : rows) {
+				total.merge(row.height);
+				if (total.peak >= modulus)
+					return false;
 			}
-		}
+			return height_factor * total.peak < modulus;
+		};
 
-		bool isok = first.ok && check_height(first.height, mod);
-		sparse_mat<int_t, index_t> matz;
-		if (!isok) {
-			matz.init(mat.nrow, mat.ncol);
-			for (size_t i = 0; i < mat.nrow; i++)
-				matz[i] = matul[i];
-		}
+		bool isok = reconstruct(mod);
 
 		auto verbose = opt->verbose;
 
@@ -2109,7 +2165,6 @@ namespace SparseRREF {
 		}
 
 		while (!isok && !opt->abort) {
-			isok = true;
 			prime = next_prime(prime);
 			auto ce = clocknow();
 			
@@ -2127,41 +2182,12 @@ namespace SparseRREF {
 			if (opt->abort)
 				break;
 			sparse_mat_direct_rref(matul, pivots, F, opt);
-			// the direct rref bails out early when aborting, which can leave matul
-			// structurally different from matz, so stop before the CRT loop below
+			// An aborted direct RREF may have incomplete rows.
 			if (opt->abort)
 				break;
-			bound = reconstruction_bound(mod1);
-			std::vector<rational_reconstruction> workers(nthreads);
-			// the CRT constants only depend on the two moduli
 			const crt_ui_stream_t crt(mod, prime);
-
-			pool.detach_loop<size_t>(0, leftrows.size(), [&](size_t i) {
-				if (opt->abort)
-					return;
-				size_t row = leftrows[i];
-				auto& worker = workers[SparseRREF::thread_id()];
-				for (size_t j = 0; j < matul[row].nnz(); j++) {
-					crt.next(matz[row][j], matul[row][j]);
-					worker.next(matq[row][j], matz[row][j], mod1, bound);
-				}
-				});
-
-			pool.wait();
-			if (opt->abort)
-				break;
-
-			rational_height total;
-			for (const auto& worker : workers) {
-				if (!worker.ok) {
-					isok = false;
-					break;
-				}
-				total.merge(worker.height);
-			}
+			isok = reconstruct(mod1, &crt);
 			mod = std::move(mod1);
-			if (isok)
-				isok = check_height(total, mod);
 		}
 		opt->verbose = verbose;
 

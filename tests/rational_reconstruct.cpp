@@ -42,6 +42,38 @@ static void check_bounds() {
     check(!state.ok, "accepted a residue with no bounded reconstruction");
 }
 
+static void check_late_mismatch(bool deferred) {
+    // The middle entry looks like -3/5 for three primes, then disagrees at 109.
+    const int_t prefix = 101 * 103 * 107;
+    const std::array<rat_t, 3> exact = {rat_t(1), rat_t(prefix - 3, int_t(5)), rat_t(-2, 7u)};
+    std::array<rat_t, 3> q;
+    std::array<int_t, 3> reference;
+    rational_reconstruction_row row{0, {}, {}};
+    int_t mod = 1;
+    for (ulong p : {101, 103, 107, 109, 113, 127, 131, 137}) {
+        const field_t F(FIELD_Fp, p);
+        const int_t next = mod * p;
+        const crt_ui_stream_t crt(mod, p);
+        std::array<ulong, 3> a;
+        for (size_t j = 0; j < q.size(); ++j) {
+            a[j] = exact[j] % F.mod;
+            reference[j] = p == 101 ? int_t(a[j]) : CRT(reference[j], mod, a[j], p);
+        }
+        // A failed row earlier in the block defers reconstruction, never verification or CRT.
+        const bool attempt = !deferred || p < 107 || p > 113;
+        row.update(q, a, next, reconstruction_bound(next), p == 101 ? nullptr : &crt, attempt);
+        if (p <= 107)
+            check(row.residues.empty() && q[1] == rat_t(-3, 5u), "premature candidate");
+        if (p == 109) {
+            check(!crt.matches(rat_t(1, 109u), 0), "noninvertible denominator");
+            check(row.residues.size() == q.size() &&
+                  std::equal(reference.begin(), reference.end(), row.residues.begin()), "lost CRT history");
+        }
+        mod = next;
+    }
+    check(row.residues.empty() && q == exact, "reconstruction after mismatch");
+}
+
 static void check_rref(size_t threads, ulong bits) {
     rref_option_t opt;
     opt->method = 1;
@@ -69,6 +101,8 @@ int main() {
     Flint::set_memory_functions();
     check_height();
     check_bounds();
+    check_late_mismatch(false);
+    check_late_mismatch(true);
     check_rref(1, 5);
     check_rref(1, 72);
     check_rref(4, 72);
