@@ -2623,7 +2623,6 @@ namespace SparseRREF {
 			perm_new = prepend_num(perm_new, (size_t)0);
 			sparse_tensor B;
 			B.data = data.transpose(perm_new, pool, sort_ind);
-			B.sort_indices(pool);
 			return B;
 		}
 
