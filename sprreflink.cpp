@@ -325,45 +325,51 @@ sparse_tensor<ulong, int, SPARSE_CSR> MSparseArray_to_sparse_tensor_ulong(Wolfra
 	return A;
 }
 
-int sparse_tensor_ulong_to_MSparseArray(WolframLibraryData ld, MSparseArray& res, const sparse_tensor<ulong, int, SPARSE_CSR>& A) {
-	auto sf = ld->sparseLibraryFunctions;
-	size_t nnz = A.nnz();
-	MTensor pos, val, dim;
-	if (!std::in_range<mint>(nnz))
+// Explicit positions already have the layout of the contraction's COO coordinates.
+int sparse_tensor_ulong_to_MSparseArray(WolframLibraryData ld, MSparseArray& res, const sparse_tensor<ulong>& A) {
+	const size_t nnz = A.nnz(), rank = A.rank();
+	if (rank == 0) {
+		// Preserve the previous empty-matrix result for a scalar contraction.
+		if (nnz)
+			report_error("sparse_tensor: a rank 0 tensor cannot be converted to a SparseArray");
+		return sparse_mat_ulong_to_MSparseArray(ld, res, {});
+	}
+	if (!std::in_range<mint>(nnz) || !std::in_range<mint>(rank))
 		return LIBRARY_FUNCTION_ERROR;
-	if (!std::in_range<mint>(A.rank()))
-		return LIBRARY_FUNCTION_ERROR;
-	mint rank_mint = static_cast<mint>(A.rank());
-	mint dims_r2[] = { static_cast<mint>(nnz), rank_mint };
-	ld->MTensor_new(MType_Integer, 2, dims_r2, &pos);
-	mint dims_r1[] = { static_cast<mint>(nnz) };
-	ld->MTensor_new(MType_Integer, 1, dims_r1, &val);
-	dims_r1[0] = rank_mint;
-	ld->MTensor_new(MType_Integer, 1, dims_r1, &dim);
+
+	MTensor pos = nullptr, val = nullptr, dim = nullptr;
+	auto finish = [&](int err) {
+		if (pos) ld->MTensor_free(pos);
+		if (val) ld->MTensor_free(val);
+		if (dim) ld->MTensor_free(dim);
+		return err;
+	};
+	const mint shape[] = { static_cast<mint>(nnz), static_cast<mint>(rank) };
+	if (ld->MTensor_new(MType_Integer, 2, shape, &pos) ||
+		ld->MTensor_new(MType_Integer, 1, shape, &val) ||
+		ld->MTensor_new(MType_Integer, 1, shape + 1, &dim))
+		return finish(LIBRARY_FUNCTION_ERROR);
 	mint* dimdata = ld->MTensor_getIntegerData(dim);
-	for (size_t i = 0; i < A.rank(); i++) {
+	for (size_t i = 0; i < rank; i++) {
 		if (!std::in_range<mint>(A.dim(i)))
-			return LIBRARY_FUNCTION_ERROR;
+			return finish(LIBRARY_FUNCTION_ERROR);
 		dimdata[i] = static_cast<mint>(A.dim(i));
 	}
 	mint* valdata = ld->MTensor_getIntegerData(val);
 	mint* posdata = ld->MTensor_getIntegerData(pos);
 	for (size_t i = 0; i < nnz; i++) {
 		if (!std::in_range<mint>(A.val(i)))
-			return LIBRARY_FUNCTION_ERROR;
+			return finish(LIBRARY_FUNCTION_ERROR);
 		valdata[i] = static_cast<mint>(A.val(i));
-		auto index_v = A.index_vector(i);
-		for (size_t j = 0; j < A.rank(); j++) {
-			if (!std::in_range<mint>(index_v[j] + 1))
-				return LIBRARY_FUNCTION_ERROR;
-			posdata[i * A.rank() + j] = static_cast<mint>(index_v[j] + 1);
+		const auto coord = A.index(i);
+		for (size_t j = 0; j < rank; j++) {
+			const auto one_based = static_cast<int64_t>(coord[j]) + 1;
+			if (!std::in_range<mint>(one_based))
+				return finish(LIBRARY_FUNCTION_ERROR);
+			*posdata++ = static_cast<mint>(one_based);
 		}
 	}
-	auto err = sf->MSparseArray_fromExplicitPositions(pos, val, dim, 0, &res);
-	ld->MTensor_free(pos);
-	ld->MTensor_free(val);
-	ld->MTensor_free(dim);
-	return err;
+	return finish(ld->sparseLibraryFunctions->MSparseArray_fromExplicitPositions(pos, val, dim, 0, &res));
 }
 
 EXTERN_C DLLEXPORT int sprref_mod_tensor_contract(WolframLibraryData ld, mint Argc, MArgument* Args, MArgument Res) {
@@ -413,8 +419,7 @@ EXTERN_C DLLEXPORT int sprref_mod_tensor_contract(WolframLibraryData ld, mint Ar
 	}
 	else {
 		thread_pool pool(nthreads);
-		auto tensorC = tensor_contract(tensorA, tensorB, idxA, idxB, F, &pool);
-		sparse_tensor<ulong, int, SPARSE_CSR> C(std::move(tensorC), &pool);
+		auto C = tensor_contract(tensorA, tensorB, idxA, idxB, F, &pool);
 		err = sparse_tensor_ulong_to_MSparseArray(ld, result, C);
 	}
 	if (err)
@@ -501,7 +506,8 @@ EXTERN_C DLLEXPORT int sprref_rat_tensor_contract(WolframLibraryData ld, mint Ar
 			return LIBRARY_FUNCTION_ERROR;
 
 		auto tensorC = tensor_contract(tensorA, tensorB, idxA, idxB, F, pool_ptr);
-		sparse_tensor<rat_t, int, SPARSE_CSR> C(std::move(tensorC), pool_ptr);
+		// tensor_contract already emits its coordinates in lexicographic order.
+		sparse_tensor<rat_t, int, SPARSE_CSR> C(std::move(tensorC), pool_ptr, false);
 		res_str = sparse_tensor_write_wxf(C, true);
 
 		// output the result(bit_array)

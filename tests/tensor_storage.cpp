@@ -150,6 +150,69 @@ static void check_bad_perm() {
     same(a, a.transpose({1, 0}).transpose({1, 0}));
 }
 
+static void check_ordered_rows(thread_pool& pool) {
+    const rat_t large("123456789012345678901234567890123456789/17");
+    COO input({8, 3, 4}, 0);
+    input.push_back({2, 1, 3}, large);
+    input.push_back({2, 0, 1}, 2);
+    input.push_back({2, 0, 1}, 3);
+    input.push_back({5, 0, 2}, 4);
+    const auto original = input;
+    const CSR raw(std::move(input), &pool, false);
+    check(raw.rowptr() == std::vector<size_t>{0, 0, 0, 3, 3, 3, 4, 4, 4});
+    same(COO(raw), original);
+    check(!raw.check_sorted() && CSR(COO(original)).check_sorted());
+    same(CSR(COO({0, 4}), nullptr, false), CSR({0, 4}));
+    same(CSR(COO({6, 3}), nullptr, false), CSR({6, 3}));
+
+    COO reversed({3, 2});
+    reversed.push_back({2, 0}, 1);
+    reversed.push_back({0, 1}, 2);
+    same(CSR(std::move(reversed), nullptr, false), CSR());
+
+    sparse_tensor<ulong, uint32_t> v({5}, 2);
+    v.push_back({0}, 2);
+    v.push_back({4}, 3);
+    const sparse_tensor<ulong, uint32_t, SPARSE_CSR> vec(std::move(v), nullptr, false);
+    check(vec.rowptr() == std::vector<size_t>{0, 1, 1, 1, 1, 2});
+    check(vec.alloc() == 2 && vec.val(0) == 2 && vec.val(1) == 3);
+}
+
+static void check_coo_conversion(thread_pool& pool) {
+    // Only two occupied rows. The second row spans several blocks of the sorted permutation.
+    COO input({100003, 50, 2});
+    for (int j = 46; j >= 0; --j) input.push_back({99999, j, 1}, j + 1);
+    input.push_back({2, 4, 0}, 9);
+    CSR expected({100003, 50, 2}, 48);
+    expected.push_back({2, 4, 0}, 9);
+    for (int j = 0; j < 47; ++j) expected.push_back({99999, j, 1}, j + 1);
+    same(CSR(input), expected);
+    same(CSR(input, &pool), expected);
+    CSR reused({2, 2}, 64);
+    reused.convert_from_COO(input, &pool);
+    same(reused, expected);
+    check(reused.alloc() == 64);
+
+    COO vector({8});
+    vector.push_back({7}, 3);
+    vector.push_back({0}, 5);
+    reused.convert_from_COO(vector, &pool);
+    check(reused.rowptr() == std::vector<size_t>{0, 1, 1, 1, 1, 1, 1, 1, 2});
+    check(reused.val(0) == 5 && reused.val(1) == 3);
+    reused.convert_from_COO(input, &pool);
+    same(reused, expected);
+    const COO empty({5, 2, 3}, 0);
+    reused.convert_from_COO(empty, &pool);
+    same(reused, CSR({5, 2, 3}));
+
+    COO bad({5, 2});
+    bad.push_back({5, 0}, 1);
+    bad.push_back({1, 0}, 2);
+    same(CSR(bad, &pool), CSR({5, 2}));
+    bad.index(0)[0] = -1;
+    same(CSR(bad), CSR({5, 2}));
+}
+
 static void check_layout(thread_pool& pool) {
     CSR a({5, 4, 7});
     a.push_back({0, 2, 5}, 1);
@@ -205,5 +268,7 @@ int main() {
     check_rank_change();
     check_reinit();
     check_bad_perm();
+    check_ordered_rows(pool);
+    check_coo_conversion(pool);
     check_layout(pool);
 }

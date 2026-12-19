@@ -12,8 +12,11 @@
 
 #include <cassert>
 #include <cstdint>
+#include <initializer_list>
 #include <limits>
 #include <numeric>
+#include <span>
+#include <utility>
 
 #include "sparse_rref.h"
 #include "scalar.h"
@@ -2115,6 +2118,7 @@ namespace SparseRREF {
 		void zero() { data.zero(); }
 		// val must not refer into this tensor's own valptr (see insert_at)
 		void insert(const index_v& l, const T& val, bool mode = true) { data.insert(l, val, mode); }
+		// For bulk construction, append to COO and move it into CSR once.
 		void push_back(const index_v& l, const T& val) { data.push_back(l, val); }
 		void canonicalize() { data.canonicalize(); }
 		void sort_indices(thread_pool* pool = nullptr) { data.sort_indices(pool); }
@@ -2178,64 +2182,69 @@ namespace SparseRREF {
 				data.init({ 0, 0 });
 				return;
 			}
-			// Note: require sorted/perm to ensure correctness
 			const auto old_rank = data.rank;
-			data.dims = l.data.dims;
-			data.rank = l.data.rank;
-			auto nnz = l.nnz();
-			auto newrank = data.rank - 1;
-			for (size_t i = 0; i < newrank; i++)
-				data.dims[i] = data.dims[i + 1];
-			data.dims.resize(newrank);
+			const size_t nnz = l.nnz(), newrank = l.rank();
+			data.dims.assign(l.data.dims.begin() + 1, l.data.dims.end());
 			data.rank = newrank;
 			if (alloc() < nnz)
 				reserve(nnz);
-			else if (old_rank != l.rank() && alloc() != 0)
-				data.colptr = s_realloc<index_t>(data.colptr, alloc() * (l.rank() - 1));
+			else if (old_rank != newrank && alloc() != 0)
+				data.colptr = s_realloc<index_t>(data.colptr, alloc() * (newrank - 1));
 			data.rowptr.assign(data.dims[0] + 1, 0);
-			const bool l_sorted = l.check_sorted();
-			if (l_sorted || pool == nullptr) {
+			if (!nnz)
+				return;
+
+			std::vector<size_t> perm;
+			if (!l.check_sorted()) {
+				perm = perm_init(nnz);
+				parallel_sort(perm.begin(), perm.end(), [&](size_t a, size_t b) {
+					return lexico_compare(l.index(a), l.index(b), newrank) < 0;
+					}, pool);
+			}
+			const auto first = l.index(perm.empty() ? 0 : perm.front())[0];
+			const auto last = l.index(perm.empty() ? nnz - 1 : perm.back())[0];
+			if (first < 0 || size_t(last) >= data.dims[0]) {
+				report_error("sparse_tensor: COO row index out of range");
+				return;
+			}
+			if (perm.empty()) {
 				std::copy_n(l.data.valptr, nnz, data.valptr);
 				for (size_t i = 0; i < nnz; i++) {
-					auto oldptr = l.data.colptr + i * newrank;
-					auto nowptr = data.colptr + i * (newrank - 1);
-					data.rowptr[oldptr[0] + 1]++;
-					std::copy(oldptr + 1, oldptr + newrank, nowptr);
+					const auto src = l.index(i);
+					data.rowptr[size_t(src[0]) + 1]++;
+					if (newrank > 1)
+						std::copy(src + 1, src + newrank, index(i));
 				}
 				rowptr_prefix_sum(data.rowptr, data.dims[0]);
+				return;
 			}
-			if (!l_sorted) {
-				std::vector<size_t> perm = perm_init(nnz);
-				auto by_index = [&](size_t a, size_t b) {
-					auto ptra = l.data.colptr + a * newrank;
-					auto ptrb = l.data.colptr + b * newrank;
-					return lexico_compare(ptra, ptrb, newrank) < 0;
-					};
-				parallel_sort(perm.begin(), perm.end(), by_index, pool);
-				if (pool == nullptr) {
-					permute(perm, data.colptr, newrank - 1);
-					permute(perm, data.valptr);
+
+			// The first entry of each row owns its offset and those of any empty
+			// rows just before it. Looking back one entry also handles split rows.
+			auto gather = [&](size_t ss, size_t ee) {
+				size_t next = ss == 0 ? 0 : size_t(l.index(perm[ss - 1])[0]) + 1;
+				for (size_t j = ss; j < ee; j++) {
+					const auto src = l.index(perm[j]);
+					while (next <= size_t(src[0]))
+						data.rowptr[next++] = j;
+					if (newrank > 1)
+						std::copy(src + 1, src + newrank, index(j));
+					data.valptr[j] = l.val(perm[j]);
 				}
-				else {
-					auto nthread = pool->get_thread_count();
-					std::vector<std::vector<size_t>> row_block_nnz(data.dims[0] + 1, std::vector<size_t>(nthread, 0));
-					pool->detach_blocks(0, nnz, [&](size_t ss, size_t ee) {
-						const auto id = SparseRREF::thread_id();
-						for (size_t j = ss; j < ee; j++) {
-							auto oldptr = l.data.colptr + perm[j] * newrank;
-							auto newptr = data.colptr + j * (newrank - 1);
-							row_block_nnz[oldptr[0]][id]++;
-							std::copy(oldptr + 1, oldptr + newrank, newptr);
-							data.valptr[j] = l.data.valptr[perm[j]];
-						}
-					});
-					pool->wait();
-					rowptr_from_block_counts(row_block_nnz, data.rowptr, data.dims[0]);
-				}
+				if (ee == nnz)
+					std::fill(data.rowptr.begin() + next, data.rowptr.end(), nnz);
+				};
+			if (pool == nullptr)
+				gather(0, nnz);
+			else {
+				pool->detach_blocks(0, nnz, gather);
+				pool->wait();
 			}
 		}
 
-		void move_from_COO(sparse_tensor<T, index_t, SPARSE_COO>&& l, thread_pool* pool = nullptr) noexcept {
+		// With sort_ind=false, rows must already be grouped in increasing order.
+		// Keep the input order within each row, including duplicates.
+		void move_from_COO(sparse_tensor<T, index_t, SPARSE_COO>&& l, thread_pool* pool = nullptr, bool sort_ind = true) noexcept {
 			// a rank 0 tensor has no CSR form: there is no row index to build the rowptr from, and the
 			// data.dims[0] reads below would be out of bounds. The empty matrix is all that CSR can
 			// express here, so report the lost entries and return it
@@ -2246,31 +2255,33 @@ namespace SparseRREF {
 				data.init({ 0, 0 });
 				return;
 			}
-			// Note: require sorted/perm to ensure correctness
-			// use move to avoid memory problems, then no need to mention l
+			if (sort_ind && !l.check_sorted())
+				l.sort_indices(pool);
+
+			const size_t rows = l.dim(0), rank = l.rank(), nnz = l.nnz();
+			std::vector<size_t> offsets(rows + 1);
 			data = std::move(l.data);
-			// ensure sorted
-			if (!data.check_sorted())
-				data.sort_indices(pool);
-			// remove the first dimension
-			auto newrank = data.rank - 1;
-			for (size_t i = 0; i < newrank; i++)
-				data.dims[i] = data.dims[i + 1];
-			data.dims.resize(newrank);
-			// then recompute the rowptr and colptr
-			// first compute nnz for each row
-			std::vector<size_t> rowptr(data.dims[0] + 1, 0);
-			auto nnz = data.rowptr[1];
-			for (size_t i = 0; i < nnz; i++) {
-				auto oldptr = data.colptr + i * newrank;
-				auto nowptr = data.colptr + i * (newrank - 1);
-				rowptr[oldptr[0] + 1]++;
-				for (size_t j = 0; j < newrank - 1; j++)
-					nowptr[j] = oldptr[j + 1];
+			// Strip the leading coordinate in place. The write cursor always
+			// trails the unread coordinates, so no second index buffer is needed.
+			size_t last_row = 0;
+			auto dst = data.colptr;
+			for (size_t i = 0; i < nnz; ++i) {
+				const auto src = data.colptr + i * rank;
+				const size_t row = src[0];
+				if (row < last_row || row >= rows) {
+					report_error("sparse_tensor: COO rows must be in range and nondecreasing");
+					data.init({ 0, 0 }, 0);
+					return;
+				}
+				++offsets[row + 1];
+				last_row = row;
+				for (size_t j = 1; j < rank; ++j)
+					*dst++ = src[j];
 			}
-			rowptr_prefix_sum(rowptr, data.dims[0]);
-			data.rowptr = std::move(rowptr);
-			data.rank = newrank;
+			rowptr_prefix_sum(offsets, rows);
+			data.rowptr = std::move(offsets);
+			data.dims.erase(data.dims.begin());
+			data.rank = rank;
 			// Keep the coordinate buffer large enough for the advertised capacity.
 			if (data.alloc == nnz && nnz != 0)
 				data.colptr = s_realloc<index_t>(data.colptr, nnz * (data.rank - 1));
@@ -2286,10 +2297,8 @@ namespace SparseRREF {
 			return *this;
 		}
 
-		// suppose that COO tensor is sorted
-		sparse_tensor(sparse_tensor<T, index_t, SPARSE_COO>&& l, thread_pool* pool = nullptr) noexcept {
-			// Note: require sorted/perm to ensure correctness
-			move_from_COO(std::move(l), pool);
+		sparse_tensor(sparse_tensor<T, index_t, SPARSE_COO>&& l, thread_pool* pool = nullptr, bool sort_ind = true) noexcept {
+			move_from_COO(std::move(l), pool, sort_ind);
 		}
 
 		sparse_tensor& operator=(sparse_tensor<T, index_t, SPARSE_COO>&& l) noexcept {
@@ -2636,6 +2645,14 @@ namespace SparseRREF {
 			data.rowptr[1]++; // increase the nnz
 		}
 		void push_back(const index_v& l, const T& new_val) { push_back(l.data(), new_val); }
+		// In particular, {0} denotes the first entry of a vector, not a null pointer.
+		void push_back(std::initializer_list<index_t> l, const T& new_val) {
+			if (l.size() != rank()) {
+				report_error("sparse_tensor.push_back: expected one index per axis");
+				return;
+			}
+			push_back(l.begin(), new_val);
+		}
 		void pop_back() { if (data.rowptr[1] != 0) data.rowptr[1]--; }
 		inline void canonicalize() { data.canonicalize(); }
 		inline void sort_indices(thread_pool* pool = nullptr) { data.sort_indices(pool); }
